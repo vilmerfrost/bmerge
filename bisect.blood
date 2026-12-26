@@ -1,0 +1,558 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct PoisonBranch {
+    pub kind: str,
+    pub branch: str,
+    pub failure_snippet: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PairwiseInteraction {
+    pub kind: str,
+    pub branch_a: str,
+    pub branch_b: str,
+    pub failure_snippet: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchReport {
+    pub mode: str,
+    pub status: str,
+    pub base: str,
+    pub base_commit: str,
+    pub final_tree_sha: str,
+    pub total_branches: u64,
+    pub gate_runs_executed: u64,
+    pub serial_runs_saved: u64,
+    pub fold_ms: u64,
+    pub total_ms: u64,
+    pub clean_branches: Vec<str>,
+    pub ejected_conflicts: Vec<TextConflict>,
+    pub poison_branches: Vec<PoisonBranch>,
+    pub interactions: Vec<PairwiseInteraction>,
+    pub failure_snippet: str,
+}
+
+priv struct CachedEval {
+    pub passed: bool,
+    pub tree_sha: str,
+    pub failure_snippet: str,
+}
+
+priv struct BisectRunner {
+    pub ctx: RepoContext,
+    pub gate_cmd: str,
+    pub order_index: Map<str, u64>,
+    pub cache: Map<str, CachedEval>,
+    pub gate_runs: u64,
+    pub total_fold_ms: u64,
+}
+
+priv fn elapsed_ms_u64(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns {
+        return 0u64
+    }
+    (end_ns - start_ns) / 1_000_000u64
+}
+
+priv fn serial_saved(conflict_free_count: u64, gate_runs: u64) -> u64 {
+    if conflict_free_count > gate_runs {
+        conflict_free_count - gate_runs
+    } else {
+        0u64
+    }
+}
+
+priv fn canonical_subset(order_index: Map<str, u64>, branches: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let unique: Vec<str> = []
+    for b in branches {
+        if !seen.contains(b) {
+            seen.insert(b.clone())
+            unique.push(b.clone())
+        }
+    }
+    unique.sort_by { (a: str, b: str) -> std.Ordering =>
+        let ia = order_index.get_cloned(a) ?? std.u64.MAX
+        let ib = order_index.get_cloned(b) ?? std.u64.MAX
+        ia.cmp(ib)
+    }
+    unique
+}
+
+priv fn subset_key(branches: Vec<str>) -> str {
+    std.text.join(branches, "\n")
+}
+
+priv fn concat_subsets(order_index: Map<str, u64>, left: Vec<str>, right: Vec<str>) -> Vec<str> {
+    let merged: Vec<str> = []
+    for b in left {
+        merged.push(b.clone())
+    }
+    for b in right {
+        merged.push(b.clone())
+    }
+    canonical_subset(order_index, merged)
+}
+
+priv fn remove_branch(xs: Vec<str>, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in xs {
+        if b != target {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+priv fn slice_branches(xs: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in start..end {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn eval_subset(
+    mut runner: BisectRunner,
+    raw_subset: Vec<str>,
+) -> CachedEval needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let subset = canonical_subset(runner.order_index, raw_subset)
+    if subset.is_empty() {
+        return CachedEval {
+            passed: true,
+            tree_sha: runner.ctx.base_tree.clone(),
+            failure_snippet: "",
+        }
+    }
+
+    let key = subset_key(subset)
+    if runner.cache.get_view(key) is .Some(hit) {
+        return CachedEval {
+            passed: hit.passed,
+            tree_sha: hit.tree_sha.clone(),
+            failure_snippet: hit.failure_snippet.clone(),
+        }
+    }
+
+    let folded = fold_branches(runner.ctx, subset)?
+    runner.total_fold_ms = runner.total_fold_ms + folded.fold_ms
+
+    if !folded.ejected_conflicts.is_empty() {
+        let first_conflict = folded.ejected_conflicts[0]
+        let files_joined = std.text.join(first_conflict.files, ", ")
+        let eval = CachedEval {
+            passed: false,
+            tree_sha: folded.tree_sha.clone(),
+            failure_snippet: "TEXT_CONFLICT(${first_conflict.branch}): $files_joined",
+        }
+        runner.cache.insert(move key, CachedEval {
+            passed: eval.passed,
+            tree_sha: eval.tree_sha.clone(),
+            failure_snippet: eval.failure_snippet.clone(),
+        })
+        return eval
+    }
+
+    let outcome = run_gate_on_tree(runner.ctx, folded.tree_sha, runner.gate_cmd)?
+    runner.gate_runs = runner.gate_runs + 1u64
+
+    let eval = CachedEval {
+        passed: outcome.passed,
+        tree_sha: folded.tree_sha,
+        failure_snippet: outcome.failure_snippet,
+    }
+    runner.cache.insert(move key, CachedEval {
+        passed: eval.passed,
+        tree_sha: eval.tree_sha.clone(),
+        failure_snippet: eval.failure_snippet.clone(),
+    })
+    eval
+}
+
+priv struct TransitionResult {
+    pub passing_prefix: Vec<str>,
+    pub trigger_branch: str,
+    pub failure_snippet: str,
+}
+
+/// Binary-searches `candidates` under a passing `initial_prefix` (where `initial_prefix + candidates`
+/// fails) in `ceil(log2(|candidates|))` gate runs to find a single `trigger_branch` such that
+/// `passing_prefix` passes while `passing_prefix + [trigger_branch]` fails.
+priv fn find_transition_branch(
+    mut runner: BisectRunner,
+    initial_prefix: Vec<str>,
+    initial_candidates: Vec<str>,
+    initial_failure: str,
+) -> TransitionResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let prefix = initial_prefix.clone()
+    let candidates = initial_candidates.clone()
+    let last_failure = initial_failure.clone()
+
+    while candidates.len() > 1u64 {
+        let mid = candidates.len() / 2u64
+        let left = slice_branches(candidates, 0u64, mid)
+        let right = slice_branches(candidates, mid, candidates.len())
+        let probe = concat_subsets(runner.order_index, prefix, left)
+        let res = eval_subset(mut runner, probe)?
+        if !res.passed {
+            candidates = left
+            last_failure = res.failure_snippet
+        } else {
+            prefix = concat_subsets(runner.order_index, prefix, left)
+            candidates = right
+        }
+    }
+
+    TransitionResult {
+        passing_prefix: prefix,
+        trigger_branch: candidates[0].clone(),
+        failure_snippet: last_failure,
+    }
+}
+
+priv fn dedup_branches(branches: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for b in branches {
+        let trimmed = b.trim()
+        if !trimmed.is_empty() && !seen.contains(trimmed) {
+            seen.insert(trimmed.clone())
+            out.push(move trimmed)
+        }
+    }
+    out
+}
+
+/// Speculatively folds all branches, ejects text conflicts up front, and runs `--gate-cmd` once.
+pub fn run_check(
+    repo_path: str,
+    base_ref: str,
+    branches: Vec<str>,
+    gate_cmd: str,
+) -> BatchReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let unique_branches = dedup_branches(branches)
+    if unique_branches.is_empty() {
+        fail MergeError.InvalidInput { detail: "at least one candidate branch is required" }
+    }
+    let start_ns = std.sys.Clock.now()
+    let total_branches = unique_branches.len()
+
+    let ctx = open_repo(repo_path, base_ref, unique_branches)?
+    let initial_fold = fold_branches(ctx, unique_branches)?
+    let conflict_free = initial_fold.included_branches
+    let conflict_free_count = conflict_free.len()
+
+    if conflict_free.is_empty() {
+        let end_ns = std.sys.Clock.now()
+        return BatchReport {
+            mode: "check",
+            status: "ALL_CONFLICTED",
+            base: base_ref.clone(),
+            base_commit: ctx.base_commit,
+            final_tree_sha: initial_fold.tree_sha,
+            total_branches,
+            gate_runs_executed: 0u64,
+            serial_runs_saved: 0u64,
+            fold_ms: initial_fold.fold_ms,
+            total_ms: elapsed_ms_u64(start_ns, end_ns),
+            clean_branches: [],
+            ejected_conflicts: initial_fold.ejected_conflicts,
+            poison_branches: [],
+            interactions: [],
+            failure_snippet: "all candidate branches hit text conflicts during speculative fold",
+        }
+    }
+
+    let outcome = run_gate_on_tree(ctx, initial_fold.tree_sha, gate_cmd)?
+    let end_ns = std.sys.Clock.now()
+
+    if outcome.passed {
+        BatchReport {
+            mode: "check",
+            status: "BATCH_GREEN",
+            base: base_ref.clone(),
+            base_commit: ctx.base_commit,
+            final_tree_sha: initial_fold.tree_sha,
+            total_branches,
+            gate_runs_executed: 1u64,
+            serial_runs_saved: serial_saved(conflict_free_count, 1u64),
+            fold_ms: initial_fold.fold_ms,
+            total_ms: elapsed_ms_u64(start_ns, end_ns),
+            clean_branches: conflict_free,
+            ejected_conflicts: initial_fold.ejected_conflicts,
+            poison_branches: [],
+            interactions: [],
+            failure_snippet: "",
+        }
+    } else {
+        BatchReport {
+            mode: "check",
+            status: "BATCH_RED",
+            base: base_ref.clone(),
+            base_commit: ctx.base_commit,
+            final_tree_sha: initial_fold.tree_sha,
+            total_branches,
+            gate_runs_executed: 1u64,
+            serial_runs_saved: 0u64,
+            fold_ms: initial_fold.fold_ms,
+            total_ms: elapsed_ms_u64(start_ns, end_ns),
+            clean_branches: [],
+            ejected_conflicts: initial_fold.ejected_conflicts,
+            poison_branches: [],
+            interactions: [],
+            failure_snippet: outcome.failure_snippet,
+        }
+    }
+}
+
+/// Speculatively folds all branches, ejects text conflicts up front, runs `--gate-cmd` once on the
+/// full conflict-free batch, and on failure runs automatic `O(log N)` bisection to separate all
+/// clean branches from single poison branches and pairwise semantic interactions.
+pub fn run_bisect(
+    repo_path: str,
+    base_ref: str,
+    branches: Vec<str>,
+    gate_cmd: str,
+) -> BatchReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let unique_branches = dedup_branches(branches)
+    if unique_branches.is_empty() {
+        fail MergeError.InvalidInput { detail: "at least one candidate branch is required" }
+    }
+    let start_ns = std.sys.Clock.now()
+    let total_branches = unique_branches.len()
+
+    let ctx = open_repo(repo_path, base_ref, unique_branches)?
+    let initial_fold = fold_branches(ctx, unique_branches)?
+    let conflict_free = initial_fold.included_branches
+    let conflict_free_count = conflict_free.len()
+
+    if conflict_free.is_empty() {
+        let end_ns = std.sys.Clock.now()
+        return BatchReport {
+            mode: "bisect",
+            status: "ALL_CONFLICTED",
+            base: base_ref.clone(),
+            base_commit: ctx.base_commit,
+            final_tree_sha: initial_fold.tree_sha,
+            total_branches,
+            gate_runs_executed: 0u64,
+            serial_runs_saved: 0u64,
+            fold_ms: initial_fold.fold_ms,
+            total_ms: elapsed_ms_u64(start_ns, end_ns),
+            clean_branches: [],
+            ejected_conflicts: initial_fold.ejected_conflicts,
+            poison_branches: [],
+            interactions: [],
+            failure_snippet: "all candidate branches hit text conflicts during speculative fold",
+        }
+    }
+
+    let order_index = Map.new<str, u64>()
+    for i in 0..conflict_free.len() {
+        order_index.insert(conflict_free[i].clone(), i)
+    }
+
+    // Happy-path check on the already-folded tree avoids a redundant fold!
+    let first_gate = run_gate_on_tree(ctx, initial_fold.tree_sha, gate_cmd)?
+    if first_gate.passed {
+        let end_ns = std.sys.Clock.now()
+        return BatchReport {
+            mode: "bisect",
+            status: "BATCH_GREEN",
+            base: base_ref.clone(),
+            base_commit: ctx.base_commit,
+            final_tree_sha: initial_fold.tree_sha,
+            total_branches,
+            gate_runs_executed: 1u64,
+            serial_runs_saved: serial_saved(conflict_free_count, 1u64),
+            fold_ms: initial_fold.fold_ms,
+            total_ms: elapsed_ms_u64(start_ns, end_ns),
+            clean_branches: conflict_free,
+            ejected_conflicts: initial_fold.ejected_conflicts,
+            poison_branches: [],
+            interactions: [],
+            failure_snippet: "",
+        }
+    }
+
+    // Seed the cache with the failed full-batch evaluation so it is never re-executed.
+    let cache = Map.new<str, CachedEval>()
+    let full_key = subset_key(conflict_free)
+    cache.insert(move full_key, CachedEval {
+        passed: false,
+        tree_sha: initial_fold.tree_sha.clone(),
+        failure_snippet: first_gate.failure_snippet.clone(),
+    })
+
+    let runner = BisectRunner {
+        ctx,
+        gate_cmd: gate_cmd.clone(),
+        order_index,
+        cache,
+        gate_runs: 1u64,
+        total_fold_ms: initial_fold.fold_ms,
+    }
+
+    let working = conflict_free
+    let poisons: Vec<PoisonBranch> = []
+    let interactions: Vec<PairwiseInteraction> = []
+    let final_tree = runner.ctx.base_tree.clone()
+
+    while !working.is_empty() {
+        let whole_eval = eval_subset(mut runner, working)?
+        if whole_eval.passed {
+            final_tree = whole_eval.tree_sha
+            break
+        }
+
+        if working.len() == 1u64 {
+            poisons.push(PoisonBranch {
+                kind: "SINGLE_POISON",
+                branch: working[0].clone(),
+                failure_snippet: whole_eval.failure_snippet,
+            })
+            working = []
+            break
+        }
+
+        let empty_prefix: Vec<str> = []
+        let trans = find_transition_branch(
+            mut runner,
+            empty_prefix,
+            working,
+            whole_eval.failure_snippet,
+        )?
+
+        let solo_b_vec: Vec<str> = [trans.trigger_branch.clone()]
+        let solo_b = eval_subset(mut runner, solo_b_vec)?
+
+        if !solo_b.passed {
+            poisons.push(PoisonBranch {
+                kind: "SINGLE_POISON",
+                branch: trans.trigger_branch.clone(),
+                failure_snippet: solo_b.failure_snippet,
+            })
+            working = remove_branch(working, trans.trigger_branch)
+        } else if trans.passing_prefix.is_empty() {
+            // Trigger failed in context [] yet passed solo (non-deterministic/flaky gate);
+            // eject it as poison with the observed failure snippet to ensure progress.
+            poisons.push(PoisonBranch {
+                kind: "SINGLE_POISON",
+                branch: trans.trigger_branch.clone(),
+                failure_snippet: trans.failure_snippet,
+            })
+            working = remove_branch(working, trans.trigger_branch)
+        } else {
+            // `passing_prefix` passes alone, `[trigger_branch]` passes alone,
+            // and `passing_prefix + [trigger_branch]` fails: pinpoint the interacting partner!
+            let b_ctx: Vec<str> = [trans.trigger_branch.clone()]
+            let partner_trans = find_transition_branch(
+                mut runner,
+                b_ctx,
+                trans.passing_prefix,
+                trans.failure_snippet,
+            )?
+            let partner_a = partner_trans.trigger_branch
+
+            // Verify partner_a passes alone so a masked poison is never misclassified as pairwise.
+            let solo_a_vec: Vec<str> = [partner_a.clone()]
+            let solo_a = eval_subset(mut runner, solo_a_vec)?
+
+            if !solo_a.passed {
+                poisons.push(PoisonBranch {
+                    kind: "SINGLE_POISON",
+                    branch: partner_a.clone(),
+                    failure_snippet: solo_a.failure_snippet,
+                })
+                working = remove_branch(working, partner_a)
+            } else {
+                let pair_vec = concat_subsets(
+                    runner.order_index,
+                    [partner_a.clone()],
+                    [trans.trigger_branch.clone()],
+                )
+                let pair_eval = eval_subset(mut runner, pair_vec)?
+                let pair_snippet = if !pair_eval.passed {
+                    pair_eval.failure_snippet
+                } else {
+                    partner_trans.failure_snippet
+                }
+
+                // Order (branch_a, branch_b) deterministically by original branch order.
+                let idx_a = runner.order_index.get_cloned(partner_a) ?? 0u64
+                let idx_b = runner.order_index.get_cloned(trans.trigger_branch) ?? 0u64
+                let first_b = if idx_a <= idx_b { partner_a.clone() } else { trans.trigger_branch.clone() }
+                let second_b = if idx_a <= idx_b { trans.trigger_branch.clone() } else { partner_a.clone() }
+
+                interactions.push(PairwiseInteraction {
+                    kind: "PAIRWISE_INTERACTION",
+                    branch_a: first_b.clone(),
+                    branch_b: second_b.clone(),
+                    failure_snippet: pair_snippet,
+                })
+                working = remove_branch(working, first_b)
+                working = remove_branch(working, second_b)
+            }
+        }
+    }
+
+    let end_ns = std.sys.Clock.now()
+    BatchReport {
+        mode: "bisect",
+        status: "BISECT_COMPLETE",
+        base: base_ref.clone(),
+        base_commit: runner.ctx.base_commit,
+        final_tree_sha: final_tree,
+        total_branches,
+        gate_runs_executed: runner.gate_runs,
+        serial_runs_saved: serial_saved(conflict_free_count, runner.gate_runs),
+        fold_ms: runner.total_fold_ms,
+        total_ms: elapsed_ms_u64(start_ns, end_ns),
+        clean_branches: working,
+        ejected_conflicts: initial_fold.ejected_conflicts,
+        poison_branches: poisons,
+        interactions,
+        failure_snippet: "",
+    }
+}
+
+pub fn format_json(report: BatchReport) -> str {
+    let compact = std.json.encode<BatchReport>(report)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_human(report: BatchReport) -> str {
+    let out = ""
+    out.push("bmerge ${report.mode}: ${report.status}\n")
+    out.push("  base: ${report.base} (${report.base_commit})\n")
+    out.push("  tree: ${report.final_tree_sha}\n")
+    out.push("  branches: ${report.total_branches} total, ${report.clean_branches.len()} clean, ${report.ejected_conflicts.len()} text-conflict, ${report.poison_branches.len()} poison, ${report.interactions.len()} pairwise\n")
+    out.push("  gates: ${report.gate_runs_executed} executed (${report.serial_runs_saved} serial runs saved)\n")
+    out.push("  timing: fold ${report.fold_ms} ms, total ${report.total_ms} ms\n")
+
+    if !report.clean_branches.is_empty() {
+        let joined = std.text.join(report.clean_branches, ", ")
+        out.push("  CLEAN: $joined\n")
+    }
+    for c in report.ejected_conflicts {
+        let files = std.text.join(c.files, ", ")
+        out.push("  TEXT_CONFLICT(${c.branch}): $files\n")
+    }
+    for p in report.poison_branches {
+        out.push("  SINGLE_POISON(${p.branch}): ${p.failure_snippet}\n")
+    }
+    for inter in report.interactions {
+        out.push("  PAIRWISE_INTERACTION(${inter.branch_a}, ${inter.branch_b}): ${inter.failure_snippet}\n")
+    }
+    if !report.failure_snippet.is_empty() {
+        out.push("  FAILURE: ${report.failure_snippet}\n")
+    }
+
+    out
+}

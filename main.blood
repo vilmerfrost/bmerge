@@ -4,13 +4,238 @@ pub fn version() -> str {
     "0.1.0"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("bmerge 0.1.0 — Blood speculative batch merge-train & log-N bisect engine\n")?
-    } catch {
-        _ => return 1
+@derive(Copy, Eq, Show)
+pub enum CliMode {
+    Check,
+    Bisect,
+    Help,
+    Version,
+}
+
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub mode: CliMode,
+    pub repo: str,
+    pub base: str,
+    pub branches: Vec<str>,
+    pub gate_cmd: str,
+    pub json: bool,
+}
+
+pub fn usage_text() -> str {
+    "bmerge 0.1.0 — Blood speculative batch merge-train & O(log N) bisector\n\nUsage:\n  bmerge check  --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--json]\n  bmerge bisect --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--json]\n  bmerge --version\n  bmerge --help\n"
+}
+
+priv fn parse_branch_list(raw: str) -> Vec<str> {
+    let parts = raw.split(",")
+    let out: Vec<str> = []
+    for p in parts {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() {
+            out.push(move trimmed)
+        }
     }
-    0
+    out
+}
+
+priv fn take_flag_value(args: Vec<str>, idx: u64, flag_name: str) -> str fails { MergeError } {
+    if idx + 1u64 >= args.len() {
+        fail MergeError.InvalidInput { detail: "missing value for $flag_name" }
+    }
+    args[idx + 1u64].clone()
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
+    if args.is_empty() {
+        return CliArgs {
+            mode: .Help,
+            repo: "",
+            base: "",
+            branches: [],
+            gate_cmd: "",
+            json: false,
+        }
+    }
+
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        return CliArgs {
+            mode: .Help,
+            repo: "",
+            base: "",
+            branches: [],
+            gate_cmd: "",
+            json: false,
+        }
+    }
+    if first == "-V" || first == "--version" || first == "version" {
+        return CliArgs {
+            mode: .Version,
+            repo: "",
+            base: "",
+            branches: [],
+            gate_cmd: "",
+            json: false,
+        }
+    }
+
+    let mode: CliMode = if first == "check" {
+        .Check
+    } else if first == "bisect" {
+        .Bisect
+    } else {
+        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check' or 'bisect')" }
+    }
+
+    let repo = ""
+    let base = ""
+    let branches: Vec<str> = []
+    let gate_cmd = ""
+    let json = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return CliArgs {
+                mode: .Help,
+                repo: "",
+                base: "",
+                branches: [],
+                gate_cmd: "",
+                json: false,
+            }
+        } else if arg == "--json" {
+            json = true
+            i = i + 1u64
+        } else if arg == "--repo" {
+            repo = take_flag_value(args, i, "--repo")?
+            i = i + 2u64
+        } else if arg.starts_with("--repo=") {
+            repo = arg[7..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--base" {
+            base = take_flag_value(args, i, "--base")?
+            i = i + 2u64
+        } else if arg.starts_with("--base=") {
+            base = arg[7..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--branches" {
+            let raw = take_flag_value(args, i, "--branches")?
+            for b in parse_branch_list(raw) {
+                branches.push(b.clone())
+            }
+            i = i + 2u64
+        } else if arg.starts_with("--branches=") {
+            let raw = arg[11..arg.len()].clone()
+            for b in parse_branch_list(raw) {
+                branches.push(b.clone())
+            }
+            i = i + 1u64
+        } else if arg == "--gate-cmd" {
+            gate_cmd = take_flag_value(args, i, "--gate-cmd")?
+            i = i + 2u64
+        } else if arg.starts_with("--gate-cmd=") {
+            gate_cmd = arg[11..arg.len()].clone()
+            i = i + 1u64
+        } else {
+            fail MergeError.InvalidInput { detail: "unknown argument '$arg'" }
+        }
+    }
+
+    if repo.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "missing required --repo PATH" }
+    }
+    if base.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "missing required --base REF" }
+    }
+    if branches.is_empty() {
+        fail MergeError.InvalidInput { detail: "missing required --branches b1,b2,..." }
+    }
+    if gate_cmd.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "missing required --gate-cmd \"...\"" }
+    }
+
+    CliArgs {
+        mode,
+        repo,
+        base,
+        branches,
+        gate_cmd,
+        json,
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bmerge write error: ${kind.message()}")
+        },
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let parsed = try {
+        parse_cli_args(args)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        },
+    }
+
+    match parsed.mode {
+        .Help => {
+            write_stdout(usage_text())
+            return 0u8
+        },
+        .Version => {
+            write_stdout("bmerge ${version()}\n")
+            return 0u8
+        },
+        .Check => {
+            let report = try {
+                run_check(parsed.repo, parsed.base, parsed.branches, parsed.gate_cmd)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
+                    return 2u8
+                },
+            }
+            if parsed.json {
+                write_stdout("${format_json(report)}\n")
+            } else {
+                write_stdout(format_human(report))
+            }
+            if report.status == "BATCH_GREEN" { 0u8 } else { 1u8 }
+        },
+        .Bisect => {
+            let report = try {
+                run_bisect(parsed.repo, parsed.base, parsed.branches, parsed.gate_cmd)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
+                    return 2u8
+                },
+            }
+            if parsed.json {
+                write_stdout("${format_json(report)}\n")
+            } else {
+                write_stdout(format_human(report))
+            }
+            0u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
 }
 
 test "version_nonempty" {

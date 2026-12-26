@@ -1,0 +1,361 @@
+namespace bmerge
+
+priv fn test_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn write_repo_file(repo: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(repo, rel)
+    std.sys.Fs.write(full, std.bytes.of_str(content))?
+}
+
+priv fn init_test_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = test_git(repo, ["init", "-b", "main"])?
+    let _ = test_git(repo, ["config", "user.email", "test@example.invalid"])?
+    let _ = test_git(repo, ["config", "user.name", "bmerge-test"])?
+    let _ = test_git(repo, ["config", "commit.gpgsign", "false"])?
+    write_repo_file(repo, "shared.txt", "base-content\n")?
+    write_repo_file(repo, "README.txt", "base repo\n")?
+    let _ = test_git(repo, ["add", "."])?
+    let _ = test_git(repo, ["commit", "-m", "initial base"])?
+}
+
+priv fn add_branch_file(
+    repo: str,
+    base: str,
+    branch: str,
+    filename: str,
+    content: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = test_git(repo, ["checkout", "-b", branch.clone(), base.clone()])?
+    write_repo_file(repo, filename, content)?
+    let _ = test_git(repo, ["add", filename.clone()])?
+    let _ = test_git(repo, ["commit", "-m", "commit on $branch"])?
+    let _ = test_git(repo, ["checkout", base.clone()])?
+}
+
+priv fn standard_gate_cmd() -> str {
+    r#"sh -c 'for f in mod_*.txt; do [ -f "$f" ] || continue; if grep -q POISON "$f"; then echo "FAIL: broken invariant in $f" >&2; exit 1; fi; done; if [ -f feat_a.txt ] && [ -f feat_b.txt ]; then echo "INTERACTION: feat_a conflicts semantically with feat_b" >&2; exit 1; fi; exit 0'"#
+}
+
+test "eight_clean_branches_verified_in_one_gate_run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        let branches: Vec<str> = []
+        for i in 1u64..=8u64 {
+            let b = "lane-$i"
+            add_branch_file(repo, "main", b, "mod_${i}.txt", "OK lane $i\n")?
+            branches.push(move b)
+        }
+
+        let report = run_bisect(repo, "main", branches, standard_gate_cmd())?
+        assert(report.status == "BATCH_GREEN")
+        assert(report.gate_runs_executed == 1u64)
+        assert(report.serial_runs_saved == 7u64)
+        assert(report.clean_branches.len() == 8u64)
+        assert(report.clean_branches == ["lane-1", "lane-2", "lane-3", "lane-4", "lane-5", "lane-6", "lane-7", "lane-8"])
+        assert(report.ejected_conflicts.is_empty())
+        assert(report.poison_branches.is_empty())
+        assert(report.interactions.is_empty())
+
+        let check_report = run_check(repo, "main", branches, standard_gate_cmd())?
+        assert(check_report.status == "BATCH_GREEN")
+        assert(check_report.gate_runs_executed == 1u64)
+        assert(check_report.serial_runs_saved == 7u64)
+    }
+}
+
+test "text_conflict_ejected_before_gate_five_clean_pass_in_one_run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        add_branch_file(repo, "main", "lane-1", "shared.txt", "updated by lane-1\n")?
+        add_branch_file(repo, "main", "lane-conflict", "shared.txt", "conflicting edit\n")?
+        add_branch_file(repo, "main", "lane-2", "mod_2.txt", "OK 2\n")?
+        add_branch_file(repo, "main", "lane-3", "mod_3.txt", "OK 3\n")?
+        add_branch_file(repo, "main", "lane-4", "mod_4.txt", "OK 4\n")?
+        add_branch_file(repo, "main", "lane-5", "mod_5.txt", "OK 5\n")?
+
+        let branches: Vec<str> = ["lane-1", "lane-conflict", "lane-2", "lane-3", "lane-4", "lane-5"]
+        let report = run_bisect(repo, "main", branches, standard_gate_cmd())?
+
+        assert(report.status == "BATCH_GREEN")
+        assert(report.gate_runs_executed == 1u64)
+        assert(report.serial_runs_saved == 4u64)
+        assert(report.ejected_conflicts.len() == 1u64)
+        assert(report.ejected_conflicts[0].kind == "TEXT_CONFLICT")
+        assert(report.ejected_conflicts[0].branch == "lane-conflict")
+        assert(report.ejected_conflicts[0].files == ["shared.txt"])
+        assert(report.clean_branches == ["lane-1", "lane-2", "lane-3", "lane-4", "lane-5"])
+        assert(report.poison_branches.is_empty())
+        assert(report.interactions.is_empty())
+    }
+}
+
+test "one_poison_branch_among_eight_isolated_in_log_n_steps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        let branches: Vec<str> = []
+        for i in 1u64..=8u64 {
+            let b = "lane-$i"
+            let body = if i == 6u64 { "POISON failure\n" } else { "OK lane $i\n" }
+            add_branch_file(repo, "main", b, "mod_${i}.txt", body)?
+            branches.push(move b)
+        }
+
+        let report = run_bisect(repo, "main", branches, standard_gate_cmd())?
+        assert(report.status == "BISECT_COMPLETE")
+        // Full batch (1) + 3 binary-search probes + 1 solo check + 1 final verification = 6 (< 8 serial runs!)
+        assert(report.gate_runs_executed <= 6u64)
+        assert(report.gate_runs_executed < 8u64)
+        assert(report.serial_runs_saved >= 2u64)
+        assert(report.ejected_conflicts.is_empty())
+        assert(report.interactions.is_empty())
+        assert(report.poison_branches.len() == 1u64)
+        assert(report.poison_branches[0].kind == "SINGLE_POISON")
+        assert(report.poison_branches[0].branch == "lane-6")
+        assert(report.poison_branches[0].failure_snippet.contains("mod_6.txt"))
+        assert(report.clean_branches == ["lane-1", "lane-2", "lane-3", "lane-4", "lane-5", "lane-7", "lane-8"])
+
+        // Independently confirm final surviving tree passes the gate.
+        let ctx = open_repo(repo, "main", report.clean_branches)?
+        let verify = run_gate_on_tree(ctx, report.final_tree_sha, standard_gate_cmd())?
+        assert(verify.passed)
+    }
+}
+
+test "pairwise_semantic_interaction_detected_without_misblame" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        add_branch_file(repo, "main", "clean-1", "mod_1.txt", "OK 1\n")?
+        add_branch_file(repo, "main", "branch-a", "feat_a.txt", "feature A\n")?
+        add_branch_file(repo, "main", "clean-2", "mod_2.txt", "OK 2\n")?
+        add_branch_file(repo, "main", "branch-b", "feat_b.txt", "feature B\n")?
+        add_branch_file(repo, "main", "clean-3", "mod_3.txt", "OK 3\n")?
+        add_branch_file(repo, "main", "clean-4", "mod_4.txt", "OK 4\n")?
+
+        // Minimal 2-branch pairwise case: A passes alone, B passes alone, A+B fails together.
+        let pair_only: Vec<str> = ["branch-a", "branch-b"]
+        let min_report = run_bisect(repo, "main", pair_only, standard_gate_cmd())?
+        assert(min_report.status == "BISECT_COMPLETE")
+        assert(min_report.gate_runs_executed == 3u64)
+        assert(min_report.poison_branches.is_empty())
+        assert(min_report.clean_branches.is_empty())
+        assert(min_report.interactions.len() == 1u64)
+        assert(min_report.interactions[0].kind == "PAIRWISE_INTERACTION")
+        assert(min_report.interactions[0].branch_a == "branch-a")
+        assert(min_report.interactions[0].branch_b == "branch-b")
+        assert(min_report.interactions[0].failure_snippet.contains("INTERACTION:"))
+
+        // Pairwise interaction hidden among 6 branches: clean-1..4 survive green, A & B paired!
+        let all_six: Vec<str> = ["clean-1", "branch-a", "clean-2", "branch-b", "clean-3", "clean-4"]
+        let six_report = run_bisect(repo, "main", all_six, standard_gate_cmd())?
+        assert(six_report.status == "BISECT_COMPLETE")
+        assert(six_report.poison_branches.is_empty())
+        assert(six_report.interactions.len() == 1u64)
+        assert(six_report.interactions[0].kind == "PAIRWISE_INTERACTION")
+        assert(six_report.interactions[0].branch_a == "branch-a")
+        assert(six_report.interactions[0].branch_b == "branch-b")
+        assert(six_report.clean_branches == ["clean-1", "clean-2", "clean-3", "clean-4"])
+
+        let ctx = open_repo(repo, "main", six_report.clean_branches)?
+        let verify = run_gate_on_tree(ctx, six_report.final_tree_sha, standard_gate_cmd())?
+        assert(verify.passed)
+    }
+}
+
+test "two_poison_branches_among_eight_both_isolated" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        let branches: Vec<str> = []
+        for i in 1u64..=8u64 {
+            let b = "lane-$i"
+            let body = if i == 3u64 || i == 7u64 { "POISON failure\n" } else { "OK lane $i\n" }
+            add_branch_file(repo, "main", b, "mod_${i}.txt", body)?
+            branches.push(move b)
+        }
+
+        let report = run_bisect(repo, "main", branches, standard_gate_cmd())?
+        assert(report.status == "BISECT_COMPLETE")
+        assert(report.ejected_conflicts.is_empty())
+        assert(report.interactions.is_empty())
+        assert(report.poison_branches.len() == 2u64)
+        assert(report.poison_branches[0].branch == "lane-3")
+        assert(report.poison_branches[1].branch == "lane-7")
+        assert(report.clean_branches == ["lane-1", "lane-2", "lane-4", "lane-5", "lane-6", "lane-8"])
+
+        let ctx = open_repo(repo, "main", report.clean_branches)?
+        let verify = run_gate_on_tree(ctx, report.final_tree_sha, standard_gate_cmd())?
+        assert(verify.passed)
+    }
+}
+
+test "zero_mutation_invariant_head_refs_and_working_tree" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t6")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        add_branch_file(repo, "main", "lane-1", "shared.txt", "edit-1\n")?
+        add_branch_file(repo, "main", "lane-conflict", "shared.txt", "edit-conflict\n")?
+        add_branch_file(repo, "main", "lane-poison", "mod_p.txt", "POISON\n")?
+        add_branch_file(repo, "main", "lane-a", "feat_a.txt", "A\n")?
+        add_branch_file(repo, "main", "lane-b", "feat_b.txt", "B\n")?
+        add_branch_file(repo, "main", "lane-ok", "mod_ok.txt", "OK\n")?
+
+        // Leave dirty tracked modification and an untracked file in the developer worktree.
+        write_repo_file(repo, "README.txt", "local uncommitted developer work\n")?
+        write_repo_file(repo, "scratch.local", "untracked notes\n")?
+
+        let head_before = test_git(repo, ["rev-parse", "HEAD"])?
+        let refs_before = test_git(repo, ["for-each-ref"])?
+        let status_before = test_git(repo, ["status", "--porcelain"])?
+        let shared_before = std.sys.Fs.read_text(std.path.join(repo, "shared.txt"))?
+        let readme_before = std.sys.Fs.read_text(std.path.join(repo, "README.txt"))?
+        let scratch_before = std.sys.Fs.read_text(std.path.join(repo, "scratch.local"))?
+
+        let branches: Vec<str> = ["lane-1", "lane-conflict", "lane-poison", "lane-a", "lane-b", "lane-ok"]
+        let report = run_bisect(repo, "main", branches, standard_gate_cmd())?
+
+        assert(report.status == "BISECT_COMPLETE")
+        assert(report.ejected_conflicts.len() == 1u64)
+        assert(report.poison_branches.len() == 1u64)
+        assert(report.interactions.len() == 1u64)
+        assert(report.clean_branches == ["lane-1", "lane-ok"])
+
+        let head_after = test_git(repo, ["rev-parse", "HEAD"])?
+        let refs_after = test_git(repo, ["for-each-ref"])?
+        let status_after = test_git(repo, ["status", "--porcelain"])?
+        let shared_after = std.sys.Fs.read_text(std.path.join(repo, "shared.txt"))?
+        let readme_after = std.sys.Fs.read_text(std.path.join(repo, "README.txt"))?
+        let scratch_after = std.sys.Fs.read_text(std.path.join(repo, "scratch.local"))?
+
+        assert(head_before == head_after)
+        assert(refs_before == refs_after)
+        assert(status_before == status_after)
+        assert(shared_before == shared_after)
+        assert(readme_before == readme_after)
+        assert(scratch_before == scratch_after)
+    }
+}
+
+test "check_mode_fast_fails_and_json_schema_matches_contract" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t7")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        add_branch_file(repo, "main", "lane-1", "mod_1.txt", "OK 1\n")?
+        add_branch_file(repo, "main", "lane-bad", "mod_2.txt", "POISON\n")?
+
+        let branches: Vec<str> = ["lane-1", "lane-bad"]
+        let report = run_check(repo, "main", branches, standard_gate_cmd())?
+        assert(report.status == "BATCH_RED")
+        assert(report.gate_runs_executed == 1u64)
+        assert(report.clean_branches.is_empty())
+        assert(report.failure_snippet.contains("mod_2.txt"))
+
+        let json_text = format_json(report)
+        let cur = std.json.Cursor.new(json_text)
+        assert(cur.field("gate_runs_executed")?.as_u64()? == 1u64)
+        assert(cur.field("serial_runs_saved")?.as_u64()? == 0u64)
+        let _ = cur.field("fold_ms")?.as_u64()?
+        let _ = cur.field("total_ms")?.as_u64()?
+        let _ = cur.field("clean_branches")?
+        let _ = cur.field("ejected_conflicts")?
+        let _ = cur.field("poison_branches")?
+        let _ = cur.field("interactions")?
+    }
+}
+
+test "diverged_branch_preserves_newer_base_commits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        // Fork lane-old before main moves forward.
+        add_branch_file(repo, "main", "lane-old", "mod_old.txt", "OK old\n")?
+
+        // Advance main with a new required file.
+        write_repo_file(repo, "main_required.txt", "must survive\n")?
+        let _ = test_git(repo, ["add", "main_required.txt"])?
+        let _ = test_git(repo, ["commit", "-m", "advance main"])?
+
+        // Fork lane-new from advanced main.
+        add_branch_file(repo, "main", "lane-new", "mod_new.txt", "OK new\n")?
+
+        let gate = "sh -c 'test -f main_required.txt && test -f mod_old.txt && test -f mod_new.txt'"
+        let report = run_bisect(repo, "main", ["lane-old", "lane-new"], gate)?
+        assert(report.status == "BATCH_GREEN")
+        assert(report.gate_runs_executed == 1u64)
+        assert(report.clean_branches == ["lane-old", "lane-new"])
+    }
+}
+
+test "cli_arg_parsing_handles_forms_and_errors" {
+    let parsed = parse_cli_args([
+        "bisect",
+        "--repo", "/tmp/r",
+        "--base=main",
+        "--branches", "b1, b2,b3",
+        "--gate-cmd=echo ok",
+        "--json",
+    ])?
+    assert(parsed.mode == .Bisect)
+    assert(parsed.repo == "/tmp/r")
+    assert(parsed.base == "main")
+    assert(parsed.branches == ["b1", "b2", "b3"])
+    assert(parsed.gate_cmd == "echo ok")
+    assert(parsed.json)
+
+    let missing_res = try parse_cli_args(["check", "--repo", "/tmp/r"])
+    assert(missing_res.is_err())
+}
+
+test "duplicate_branch_names_are_deduplicated_preserving_order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-t9")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+
+        add_branch_file(repo, "main", "lane-1", "mod_1.txt", "OK 1\n")?
+        add_branch_file(repo, "main", "lane-2", "mod_2.txt", "OK 2\n")?
+
+        let report = run_bisect(repo, "main", ["lane-1", "lane-2", "lane-1"], standard_gate_cmd())?
+        assert(report.status == "BATCH_GREEN")
+        assert(report.total_branches == 2u64)
+        assert(report.gate_runs_executed == 1u64)
+        assert(report.clean_branches == ["lane-1", "lane-2"])
+    }
+}
