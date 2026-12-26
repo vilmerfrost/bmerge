@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 182" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+  <text x="0" y="14" font-size="15" font-weight="600" fill="#f2f2f2">8 lanes, all clean</text>
+  <text x="0" y="42" font-size="13" fill="#f2f2f2" font-weight="600">bmerge</text>
+  <path fill="#E51732" d="M60,31h9.9a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-9.9z"/>
+  <text x="80.9" y="42" font-size="13" fill="#f2f2f2" font-weight="600">1.25 s, 1 gate</text>
+  <text x="0" y="65" font-size="13" fill="#a3a3a3">serial</text>
+  <path fill="#5a5a5a" d="M60,54h84.5a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-84.5z"/>
+  <text x="155.5" y="65" font-size="13" fill="#a3a3a3">8.49 s, 8 gates</text>
+  <text x="402" y="14" font-size="15" font-weight="600" fill="#f2f2f2">16 lanes, all clean</text>
+  <text x="402" y="42" font-size="13" fill="#f2f2f2" font-weight="600">bmerge</text>
+  <path fill="#E51732" d="M462,31h11.2a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-11.2z"/>
+  <text x="484.2" y="42" font-size="13" fill="#f2f2f2" font-weight="600">1.38 s, 1 gate</text>
+  <text x="402" y="65" font-size="13" fill="#a3a3a3">serial</text>
+  <path fill="#5a5a5a" d="M462,54h171.9a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-171.9z"/>
+  <text x="644.9" y="65" font-size="13" fill="#a3a3a3">16.96 s, 16 gates</text>
+  <text x="0" y="110" font-size="15" font-weight="600" fill="#f2f2f2">16 lanes, 1 bad</text>
+  <text x="0" y="138" font-size="13" fill="#f2f2f2" font-weight="600">bmerge</text>
+  <path fill="#E51732" d="M60,127h78.2a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-78.2z"/>
+  <text x="149.2" y="138" font-size="13" fill="#f2f2f2" font-weight="600">7.88 s, 7 gates</text>
+  <text x="0" y="161" font-size="13" fill="#a3a3a3">serial</text>
+  <path fill="#5a5a5a" d="M60,150h173.0a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-173.0z"/>
+  <text x="244.0" y="161" font-size="13" fill="#a3a3a3">17.07 s, 16 gates</text>
+  <text x="402" y="110" font-size="15" font-weight="600" fill="#f2f2f2">8 lanes, 2 bad</text>
+  <text x="402" y="138" font-size="13" fill="#f2f2f2" font-weight="600">bmerge</text>
+  <path fill="#E51732" d="M462,127h121.4a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-121.4z"/>
+  <text x="594.4" y="138" font-size="13" fill="#f2f2f2" font-weight="600">12.07 s, 11 gates</text>
+  <text x="402" y="161" font-size="13" fill="#a3a3a3">serial</text>
+  <path fill="#5a5a5a" d="M462,150h84.9a3,3 0 0 1 3,3v8a3,3 0 0 1 -3,3h-84.9z"/>
+  <text x="557.9" y="161" font-size="13" fill="#a3a3a3">8.53 s, 8 gates</text>
+</svg>
