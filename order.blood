@@ -1,0 +1,458 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct OrderingReason {
+    pub producer: str,
+    pub consumer: str,
+    pub source: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OrderingCycle {
+    pub branches: Vec<str>,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct DepEdge {
+    pub producer: str,
+    pub consumer: str,
+    pub source: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct OrderingResult {
+    pub original_branches: Vec<str>,
+    pub reordered_branches: Vec<str>,
+    pub reordered: bool,
+    pub ordering_reasons: Vec<OrderingReason>,
+    pub ordering_cycles: Vec<OrderingCycle>,
+}
+
+priv fn strip_heads_prefix(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.starts_with("refs/heads/") {
+        trimmed[11..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+}
+
+/// Parses `--depends "consumer:producer,..."` into directed `producer -> consumer` edges.
+pub fn parse_depends_spec(raw: str) -> Vec<DepEdge> fails { MergeError } {
+    let out: Vec<DepEdge> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for p in parts {
+        let item = p.trim()
+        if item.is_empty() {
+            continue
+        }
+        let colon_pos = try {
+            item.find(":")?
+        } catch {
+            std.NotFound => {
+                fail MergeError.InvalidInput {
+                    detail: "invalid --depends entry '$item' (expected 'consumer:producer')",
+                }
+            },
+        }
+        let consumer = strip_heads_prefix(item[0..colon_pos].clone())
+        let rest = item[colon_pos + 1u64..item.len()].clone()
+        let has_extra_colon = try {
+            let _ = rest.find(":")?
+            true
+        } catch {
+            std.NotFound => false,
+        }
+        let producer = strip_heads_prefix(rest)
+        if has_extra_colon || consumer.is_empty() || producer.is_empty() {
+            fail MergeError.InvalidInput {
+                detail: "invalid --depends entry '$item' (expected 'consumer:producer')",
+            }
+        }
+        out.push(DepEdge {
+            producer: producer.clone(),
+            consumer: consumer.clone(),
+            source: "depends",
+            detail: "$consumer depends on $producer",
+        })
+    }
+    out
+}
+
+priv fn json_field_str(obj: view std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str_view() is .Some(s) {
+            return s.to_owned()
+        }
+    }
+    ""
+}
+
+priv fn resolve_candidate_branch(
+    raw_name: str,
+    candidate_set: Set<str>,
+    lane_to_branch: Map<str, str>,
+) -> Option<str> {
+    let name = strip_heads_prefix(raw_name)
+    if name.is_empty() {
+        return .None
+    }
+    if candidate_set.contains(name) {
+        return .Some(name)
+    }
+    if lane_to_branch.get_view(name) is .Some(mapped) {
+        let br = strip_heads_prefix(mapped.to_owned())
+        if candidate_set.contains(br) {
+            return .Some(br)
+        }
+    }
+    .None
+}
+
+priv fn is_directed_bdiff_alert(detector: str, kind: str) -> bool {
+    if detector == "merge3" || detector == "manifest" {
+        return false
+    }
+    if detector == "signature" || detector == "flag_export" || detector == "schema" {
+        return true
+    }
+    kind == "SEMANTIC_BREAK"
+        || kind == "FLAG_BREAK"
+        || kind == "EXPORT_BREAK"
+        || kind == "SCHEMA_BREAK"
+}
+
+/// Parses `bdiff-live scan --json` output into directed producer-before-consumer edges
+/// matching the given candidate branch list.
+pub fn parse_bdiff_json_text(text: str, candidates: Vec<str>) -> Vec<DepEdge> fails { MergeError } {
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail MergeError.InvalidInput {
+                detail: "failed to parse --bdiff-json as valid JSON",
+            }
+        },
+    }
+    if !root.is_object() {
+        fail MergeError.InvalidInput {
+            detail: "--bdiff-json root must be a JSON object",
+        }
+    }
+
+    let candidate_set = Set.new<str>()
+    for b in candidates {
+        candidate_set.insert(b.clone())
+    }
+
+    let lane_to_branch = Map.new<str, str>()
+    if root.get_view("worktrees") is .Some(wts) {
+        if wts.is_array() {
+            for i in 0u64..wts.len() {
+                if wts.at_view(i) is .Some(wt) {
+                    if wt.is_object() {
+                        let lane = json_field_str(wt, "lane")
+                        let branch = strip_heads_prefix(json_field_str(wt, "branch"))
+                        if !lane.is_empty() && !branch.is_empty() {
+                            lane_to_branch.insert(move lane, move branch)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let edges: Vec<DepEdge> = []
+
+    // 1. Directed contract alerts from `bdiff-live scan --json` (`lane_a` modifies contract, `lane_b` consumes it).
+    if root.get_view("alerts") is .Some(alerts) {
+        if alerts.is_array() {
+            for i in 0u64..alerts.len() {
+                if alerts.at_view(i) is .Some(alert) {
+                    if !alert.is_object() {
+                        continue
+                    }
+                    let detector = json_field_str(alert, "detector")
+                    let kind = json_field_str(alert, "kind")
+                    if !is_directed_bdiff_alert(detector, kind) {
+                        continue
+                    }
+                    let raw_a = json_field_str(alert, "lane_a")
+                    let raw_b = json_field_str(alert, "lane_b")
+                    let prod_opt = resolve_candidate_branch(raw_a, candidate_set, lane_to_branch)
+                    let cons_opt = resolve_candidate_branch(raw_b, candidate_set, lane_to_branch)
+                    if prod_opt is .Some(producer) {
+                        if cons_opt is .Some(consumer) {
+                            let summary = json_field_str(alert, "summary")
+                            let change_a = json_field_str(alert, "change_a")
+                            let detail = if !summary.is_empty() {
+                                summary
+                            } else if !change_a.is_empty() {
+                                "$kind: $change_a"
+                            } else {
+                                "$producer updates contract referenced by $consumer"
+                            }
+                            let source = if !detector.is_empty() {
+                                "bdiff-live:$detector"
+                            } else {
+                                "bdiff-live"
+                            }
+                            edges.push(DepEdge {
+                                producer,
+                                consumer,
+                                source,
+                                detail,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Optional explicit `dependencies` or `ordering_hints` arrays ({ producer, consumer, reason/detail }).
+    let hint_keys: Vec<str> = ["dependencies", "ordering_hints"]
+    for hkey in hint_keys {
+        if root.get_view(hkey) is .Some(arr) {
+            if arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(item) {
+                        if !item.is_object() {
+                            continue
+                        }
+                        let raw_p = json_field_str(item, "producer")
+                        let raw_c = json_field_str(item, "consumer")
+                        let prod_opt = resolve_candidate_branch(raw_p, candidate_set, lane_to_branch)
+                        let cons_opt = resolve_candidate_branch(raw_c, candidate_set, lane_to_branch)
+                        if prod_opt is .Some(producer) {
+                            if cons_opt is .Some(consumer) {
+                                let reason = json_field_str(item, "reason")
+                                let detail_field = json_field_str(item, "detail")
+                                let detail = if !reason.is_empty() {
+                                    reason
+                                } else if !detail_field.is_empty() {
+                                    detail_field
+                                } else {
+                                    "$producer precedes $consumer"
+                                }
+                                let src = json_field_str(item, "source")
+                                let source = if !src.is_empty() { src } else { "bdiff-live:hint" }
+                                edges.push(DepEdge {
+                                    producer,
+                                    consumer,
+                                    source,
+                                    detail,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    edges
+}
+
+/// Reads and parses a `--bdiff-json` file from disk.
+pub fn parse_bdiff_json_file(path: str, candidates: Vec<str>) -> Vec<DepEdge> needs { std.sys.Fs } fails { MergeError } {
+    if path.trim().is_empty() {
+        return []
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed { detail: "failed to read --bdiff-json '$p': $msg" }
+        },
+        std.Malformed { .. } => {
+            fail MergeError.InvalidInput { detail: "--bdiff-json '$path' is not valid UTF-8" }
+        },
+    }
+    parse_bdiff_json_text(text, candidates)?
+}
+
+priv fn find_cycle_in_unplaced(
+    n: u64,
+    placed: Vec<bool>,
+    in_adj: Vec<Vec<u64>>,
+) -> Vec<u64> {
+    // Pick the first unplaced node and walk backwards through unplaced predecessors.
+    // Every unplaced node has in_degree > 0, so every step finds an unplaced predecessor
+    // and we must revisit a node in <= n steps, yielding a true directed cycle.
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if !placed[i] {
+            start = i
+            break
+        }
+    }
+
+    let path: Vec<u64> = []
+    let pos_in_path = Map.new<u64, u64>()
+    let cur = start
+    while true {
+        if pos_in_path.get_cloned(cur) is .Some(loop_start) {
+            let cycle: Vec<u64> = []
+            for k in loop_start..path.len() {
+                cycle.push(path[k])
+            }
+            return cycle
+        }
+        pos_in_path.insert(cur, path.len())
+        path.push(cur)
+
+        let next_pred = std.u64.MAX
+        let preds = in_adj[cur]
+        for p in preds {
+            if !placed[p] && p < next_pred {
+                next_pred = p
+            }
+        }
+        if next_pred == std.u64.MAX {
+            // Defensive fallback (unreachable when all unplaced have in_degree > 0).
+            return [cur]
+        }
+        cur = next_pred
+    }
+    [start]
+}
+
+/// Deterministically topologically sorts `branches` so producers land ahead of consumers,
+/// preserving original input order for independent branches and breaking any cycles gracefully
+/// without hanging or dropping branches.
+pub fn order_branches(branches: Vec<str>, edges: Vec<DepEdge>) -> OrderingResult {
+    let n = branches.len()
+    let branch_idx = Map.new<str, u64>()
+    for i in 0u64..n {
+        branch_idx.insert(branches[i].clone(), i)
+    }
+
+    let out_adj: Vec<Vec<u64>> = []
+    let in_adj: Vec<Vec<u64>> = []
+    let in_degree: Vec<u64> = []
+    for _ in 0u64..n {
+        out_adj.push([])
+        in_adj.push([])
+        in_degree.push(0u64)
+    }
+
+    let seen_edges = Set.new<str>()
+    let reasons: Vec<OrderingReason> = []
+    let cycles: Vec<OrderingCycle> = []
+
+    for e in edges {
+        let p_opt = branch_idx.get_cloned(e.producer)
+        let c_opt = branch_idx.get_cloned(e.consumer)
+        if p_opt is .Some(p_idx) {
+            if c_opt is .Some(c_idx) {
+                if p_idx == c_idx {
+                    let self_key = "${p_idx}->${c_idx}"
+                    if !seen_edges.contains(self_key) {
+                        seen_edges.insert(move self_key)
+                        let detail = "self-dependency cycle on '${e.producer}' ignored"
+                        cycles.push(OrderingCycle {
+                            branches: [e.producer.clone()],
+                            detail: detail.clone(),
+                        })
+                        reasons.push(OrderingReason {
+                            producer: e.producer.clone(),
+                            consumer: e.consumer.clone(),
+                            source: "cycle-detected",
+                            detail,
+                        })
+                    }
+                    continue
+                }
+                let edge_key = "${p_idx}->${c_idx}"
+                if !seen_edges.contains(edge_key) {
+                    seen_edges.insert(move edge_key)
+                    out_adj[p_idx].push(c_idx)
+                    in_adj[c_idx].push(p_idx)
+                    in_degree[c_idx] = in_degree[c_idx] + 1u64
+                    reasons.push(OrderingReason {
+                        producer: e.producer.clone(),
+                        consumer: e.consumer.clone(),
+                        source: e.source.clone(),
+                        detail: e.detail.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    let placed: Vec<bool> = []
+    for _ in 0u64..n {
+        placed.push(false)
+    }
+    let ordered: Vec<str> = []
+    let placed_count: u64 = 0u64
+
+    while placed_count < n {
+        // Stable Kahn step: pick the unplaced branch with in_degree == 0 and smallest original index.
+        let chosen = std.u64.MAX
+        for i in 0u64..n {
+            if !placed[i] && in_degree[i] == 0u64 {
+                chosen = i
+                break
+            }
+        }
+
+        if chosen == std.u64.MAX {
+            // Cycle detected among remaining unplaced nodes; extract exact cycle and break cleanly.
+            let cycle_idxs = find_cycle_in_unplaced(n, placed, in_adj)
+            cycle_idxs.sort()
+            let cycle_names: Vec<str> = []
+            for ci in cycle_idxs {
+                cycle_names.push(branches[ci].clone())
+            }
+            let break_idx = cycle_idxs[0]
+            let break_name = branches[break_idx].clone()
+            let joined = std.text.join(cycle_names, ", ")
+            let detail = "dependency cycle detected among [$joined]; breaking at '$break_name' to preserve deterministic order"
+            cycles.push(OrderingCycle {
+                branches: cycle_names,
+                detail: detail.clone(),
+            })
+            let next_in_cycle = if cycle_idxs.len() > 1u64 {
+                branches[cycle_idxs[1]].clone()
+            } else {
+                break_name.clone()
+            }
+            reasons.push(OrderingReason {
+                producer: break_name,
+                consumer: next_in_cycle,
+                source: "cycle-detected",
+                detail,
+            })
+            chosen = break_idx
+        }
+
+        placed[chosen] = true
+        placed_count = placed_count + 1u64
+        ordered.push(branches[chosen].clone())
+
+        let nbrs = out_adj[chosen]
+        for v in nbrs {
+            if !placed[v] && in_degree[v] > 0u64 {
+                in_degree[v] = in_degree[v] - 1u64
+            }
+        }
+    }
+
+    let reordered = ordered != branches
+    OrderingResult {
+        original_branches: branches.clone(),
+        reordered_branches: ordered,
+        reordered,
+        ordering_reasons: reasons,
+        ordering_cycles: cycles,
+    }
+}

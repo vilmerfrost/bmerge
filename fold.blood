@@ -40,6 +40,27 @@ pub struct RepoContext {
     pub base_commit: str,
     pub base_tree: str,
     pub merge_bases: Map<str, str>,
+    pub branch_commits: Map<str, str>,
+}
+
+pub fn RepoContext.clone_ctx(ctx: RepoContext) -> RepoContext {
+    let mb_copy = Map.new<str, str>()
+    ctx.merge_bases.for_each { k, v =>
+        mb_copy.insert(k.clone(), v.clone())
+    }
+    let bc_copy = Map.new<str, str>()
+    ctx.branch_commits.for_each { k, v =>
+        bc_copy.insert(k.clone(), v.clone())
+    }
+    RepoContext {
+        repo_path: ctx.repo_path.clone(),
+        git_dir: ctx.git_dir.clone(),
+        base_ref: ctx.base_ref.clone(),
+        base_commit: ctx.base_commit.clone(),
+        base_tree: ctx.base_tree.clone(),
+        merge_bases: mb_copy,
+        branch_commits: bc_copy,
+    }
 }
 
 @derive(Eq, Show)
@@ -139,8 +160,12 @@ pub fn open_repo(repo_path: str, base_ref: str, branches: Vec<str>) -> RepoConte
     let base_tree = run_git_ok(repo_path, "rev-parse base tree", base_tree_args)?
 
     let merge_bases = Map.new<str, str>()
+    let branch_commits = Map.new<str, str>()
     for b in branches {
-        let _ = resolve_commit(repo_path, b)?
+        let sha = resolve_commit(repo_path, b)?
+        if !branch_commits.contains(b) {
+            branch_commits.insert(b.clone(), move sha)
+        }
         if !merge_bases.contains(b) {
             let mb = compute_merge_base(repo_path, base_commit, b)?
             merge_bases.insert(b.clone(), move mb)
@@ -154,6 +179,7 @@ pub fn open_repo(repo_path: str, base_ref: str, branches: Vec<str>) -> RepoConte
         base_commit,
         base_tree,
         merge_bases,
+        branch_commits,
     }
 }
 
@@ -300,6 +326,65 @@ priv fn run_env_git(index_path: str, git_dir: str, extra_args: Vec<str>, op: str
     }
 }
 
+/// Materializes `tree_sha` into an isolated disposable subdirectory under `sandbox_root` using a
+/// private `GIT_INDEX_FILE` + `git read-tree` + `git checkout-index -a -f`, and executes `gate_cmd`
+/// inside that directory. Thread-safe (`shareable` services only; caller owns `sandbox_root` cleanup).
+pub fn run_gate_on_tree_in_root(
+    ctx: RepoContext,
+    tree_sha: str,
+    gate_cmd: str,
+    sandbox_root: str,
+) -> GateOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    if gate_cmd.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "gate command must not be empty" }
+    }
+
+    let uid = std.sync.next_unique_id()
+    let job_dir = std.path.join(sandbox_root, "job-$uid")
+    let index_path = std.path.join(job_dir, "index")
+    let work_dir = std.path.join(job_dir, "work")
+
+    try {
+        std.sys.Fs.make_dir_all(work_dir)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed { detail: "failed to create work dir: $msg ($path)" }
+        },
+    }
+
+    let read_args: Vec<str> = ["read-tree", tree_sha.clone()]
+    run_env_git(index_path, ctx.git_dir, read_args, "read-tree")?
+
+    let checkout_args: Vec<str> = ["--work-tree=$work_dir", "checkout-index", "-a", "-f"]
+    run_env_git(index_path, ctx.git_dir, checkout_args, "checkout-index")?
+
+    let start_ns = std.sys.Clock.now()
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, gate_cmd)
+    std.sys.in_dir(mut cmd, work_dir)
+    let out = run_cmd_capture(cmd)?
+    let end_ns = std.sys.Clock.now()
+
+    let code = exit_code_of(out.status)
+    let passed = code == 0i64
+    let snippet = if passed {
+        ""
+    } else {
+        make_failure_snippet(out.stdout, out.stderr)
+    }
+
+    GateOutcome {
+        passed,
+        exit_code: code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        failure_snippet: snippet,
+        elapsed_ms: elapsed_ms_since(start_ns, end_ns),
+    }
+}
+
 /// Materializes `tree_sha` into an isolated disposable temporary directory using a private
 /// `GIT_INDEX_FILE` + `git read-tree` + `git checkout-index -a -f`, executes `gate_cmd` inside
 /// that directory, and always removes the temporary directory on exit via `defer`.
@@ -322,45 +407,5 @@ pub fn run_gate_on_tree(
     }
     defer std.r#test.TempDir.close_quiet(move tmp)
 
-    let root_path = tmp.path()
-    let index_path = std.path.join(root_path, "index")
-    let work_dir = std.path.join(root_path, "work")
-
-    try {
-        std.sys.Fs.make_dir_all(work_dir)?
-    } catch {
-        std.sys.IoError { kind, path, .. } => {
-            let msg = kind.message()
-            fail MergeError.IoFailed { detail: "failed to create work dir: $msg ($path)" }
-        },
-    }
-
-    let read_args: Vec<str> = ["read-tree", tree_sha.clone()]
-    run_env_git(index_path, ctx.git_dir, read_args, "read-tree")?
-
-    let checkout_args: Vec<str> = ["--work-tree=$work_dir", "checkout-index", "-a", "-f"]
-    run_env_git(index_path, ctx.git_dir, checkout_args, "checkout-index")?
-
-    let start_ns = std.sys.Clock.now()
-    let cmd = std.sys.shell_command(gate_cmd)
-    std.sys.in_dir(mut cmd, work_dir)
-    let out = run_cmd_capture(cmd)?
-    let end_ns = std.sys.Clock.now()
-
-    let code = exit_code_of(out.status)
-    let passed = code == 0i64
-    let snippet = if passed {
-        ""
-    } else {
-        make_failure_snippet(out.stdout, out.stderr)
-    }
-
-    GateOutcome {
-        passed,
-        exit_code: code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-        failure_snippet: snippet,
-        elapsed_ms: elapsed_ms_since(start_ns, end_ns),
-    }
+    run_gate_on_tree_in_root(ctx, tree_sha, gate_cmd, tmp.path())?
 }

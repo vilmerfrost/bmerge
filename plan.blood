@@ -1,0 +1,210 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct BranchRefState {
+    pub branch: str,
+    pub commit_sha: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrainReceipt {
+    pub schema_version: str,
+    pub bmerge_version: str,
+    pub mode: str,
+    pub dry_run: bool,
+    pub conductor_opt_out_env: str,
+    pub status: str,
+    pub decision: str,
+    pub base: str,
+    pub base_commit: str,
+    pub final_tree_sha: str,
+    pub jobs: u64,
+    pub total_branches: u64,
+    pub original_branches: Vec<str>,
+    pub reordered_branches: Vec<str>,
+    pub ordering_reasons: Vec<OrderingReason>,
+    pub ordering_cycles: Vec<OrderingCycle>,
+    pub branch_shas: Vec<BranchRefState>,
+    pub land_branches: Vec<str>,
+    pub clean_branches: Vec<str>,
+    pub ejected_conflicts: Vec<TextConflict>,
+    pub poison_branches: Vec<PoisonBranch>,
+    pub interactions: Vec<PairwiseInteraction>,
+    pub gate_runs_executed: u64,
+    pub serial_runs_saved: u64,
+    pub fold_ms: u64,
+    pub total_ms: u64,
+    pub receipt_path: str,
+    pub failure_snippet: str,
+}
+
+priv fn compute_train_decision(report: BatchReport) -> str {
+    if report.clean_branches.is_empty() {
+        "HOLD_ALL"
+    } else if report.clean_branches.len() == report.total_branches
+        && report.ejected_conflicts.is_empty()
+        && report.poison_branches.is_empty()
+        && report.interactions.is_empty()
+    {
+        "LAND_BATCH"
+    } else {
+        "LAND_PARTIAL"
+    }
+}
+
+pub fn format_receipt_json(receipt: TrainReceipt) -> str {
+    let compact = std.json.encode<TrainReceipt>(receipt)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+/// Atomically writes the deterministic merge-train decision receipt to `receipt_path`.
+pub fn write_receipt_atomic(receipt_path: str, receipt: TrainReceipt) needs { std.sys.Fs } fails { MergeError } {
+    if receipt_path.trim().is_empty() {
+        return
+    }
+    let parent_opt: Option<str> = try {
+        let p = std.path.parent(receipt_path)?
+        .Some(p)
+    } catch {
+        std.NotFound => .None,
+    }
+    if parent_opt is .Some(parent_dir) {
+        if !parent_dir.is_empty() && parent_dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            } catch {
+                std.sys.IoError { kind, path, .. } => {
+                    let msg = kind.message()
+                    fail MergeError.IoFailed {
+                        detail: "failed to create receipt parent dir '$path': $msg",
+                    }
+                },
+            }
+        }
+    }
+
+    let payload = "${format_receipt_json(receipt)}\n"
+    try {
+        std.sys.Fs.write_atomic(receipt_path, std.bytes.of_str(payload))?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed {
+                detail: "failed to write receipt '$path' atomically: $msg",
+            }
+        },
+    }
+}
+
+/// Executes a strictly read-only merge-train dry-run plan:
+/// orders branches (producer-before-consumer), folds and bisects in disposable temp trees,
+/// builds a deterministic `TrainReceipt`, and atomically writes it to `receipt_path` if given.
+pub fn run_plan(
+    repo_path: str,
+    base_ref: str,
+    branches: Vec<str>,
+    gate_cmd: str,
+    opts: RunOptions,
+    receipt_path: str,
+) -> TrainReceipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let exec = run_bisect_detailed(repo_path, base_ref, branches, gate_cmd, opts)?
+    let rep = exec.report
+    let decision = compute_train_decision(rep)
+
+    let branch_shas: Vec<BranchRefState> = []
+    for b in rep.reordered_branches {
+        let sha = exec.branch_commits.get_cloned(b) ?? ""
+        branch_shas.push(BranchRefState {
+            branch: b.clone(),
+            commit_sha: sha,
+        })
+    }
+
+    let receipt = TrainReceipt {
+        schema_version: "bmerge.train_receipt.v1",
+        bmerge_version: version(),
+        mode: "plan",
+        dry_run: true,
+        conductor_opt_out_env: "BMERGE_OFF=1",
+        status: rep.status,
+        decision,
+        base: rep.base,
+        base_commit: rep.base_commit,
+        final_tree_sha: rep.final_tree_sha,
+        jobs: rep.jobs,
+        total_branches: rep.total_branches,
+        original_branches: exec.original_branches,
+        reordered_branches: rep.reordered_branches,
+        ordering_reasons: rep.ordering_reasons,
+        ordering_cycles: rep.ordering_cycles,
+        branch_shas,
+        land_branches: rep.clean_branches.clone(),
+        clean_branches: rep.clean_branches,
+        ejected_conflicts: rep.ejected_conflicts,
+        poison_branches: rep.poison_branches,
+        interactions: rep.interactions,
+        gate_runs_executed: rep.gate_runs_executed,
+        serial_runs_saved: rep.serial_runs_saved,
+        fold_ms: rep.fold_ms,
+        total_ms: rep.total_ms,
+        receipt_path: receipt_path.clone(),
+        failure_snippet: rep.failure_snippet,
+    }
+
+    if !receipt_path.trim().is_empty() {
+        write_receipt_atomic(receipt_path, receipt)?
+    }
+
+    receipt
+}
+
+pub fn format_plan_human(receipt: TrainReceipt) -> str {
+    let out = ""
+    out.push("bmerge plan: ${receipt.decision} (${receipt.status}, dry-run)\n")
+    out.push("  base: ${receipt.base} (${receipt.base_commit})\n")
+    out.push("  tree: ${receipt.final_tree_sha}\n")
+    out.push("  jobs: ${receipt.jobs}\n")
+    out.push("  conductor: opt-out via ${receipt.conductor_opt_out_env}\n")
+    if !receipt.receipt_path.is_empty() {
+        out.push("  receipt: ${receipt.receipt_path}\n")
+    }
+    out.push("  branches: ${receipt.total_branches} total, ${receipt.land_branches.len()} landable, ${receipt.ejected_conflicts.len()} text-conflict, ${receipt.poison_branches.len()} poison, ${receipt.interactions.len()} pairwise\n")
+    out.push("  gates: ${receipt.gate_runs_executed} executed (${receipt.serial_runs_saved} serial runs saved)\n")
+    out.push("  timing: fold ${receipt.fold_ms} ms, total ${receipt.total_ms} ms\n")
+
+    if !receipt.ordering_reasons.is_empty() || !receipt.ordering_cycles.is_empty() {
+        let ord_joined = std.text.join(receipt.reordered_branches, ", ")
+        out.push("  ORDER: $ord_joined\n")
+        for r in receipt.ordering_reasons {
+            out.push("  ORDER_REASON(${r.producer} -> ${r.consumer}) [${r.source}]: ${r.detail}\n")
+        }
+        for cyc in receipt.ordering_cycles {
+            let cyc_joined = std.text.join(cyc.branches, ", ")
+            out.push("  ORDER_CYCLE([$cyc_joined]): ${cyc.detail}\n")
+        }
+    }
+
+    if !receipt.land_branches.is_empty() {
+        let joined = std.text.join(receipt.land_branches, ", ")
+        out.push("  LAND: $joined\n")
+    }
+    for c in receipt.ejected_conflicts {
+        let files = std.text.join(c.files, ", ")
+        out.push("  TEXT_CONFLICT(${c.branch}): $files\n")
+    }
+    for p in receipt.poison_branches {
+        out.push("  SINGLE_POISON(${p.branch}): ${p.failure_snippet}\n")
+    }
+    for inter in receipt.interactions {
+        out.push("  PAIRWISE_INTERACTION(${inter.branch_a}, ${inter.branch_b}): ${inter.failure_snippet}\n")
+    }
+    if !receipt.failure_snippet.is_empty() {
+        out.push("  FAILURE: ${receipt.failure_snippet}\n")
+    }
+
+    out
+}
