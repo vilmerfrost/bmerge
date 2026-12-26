@@ -11,6 +11,7 @@ pub enum CliMode {
     Plan,
     Apply,
     Rollback,
+    TortureCheck,
     Help,
     Version,
 }
@@ -31,11 +32,12 @@ pub struct CliArgs {
     pub to_ref: str,
     pub expected_current: str,
     pub dry_run: bool,
+    pub all: bool,
     pub json: bool,
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check    --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect   --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan     --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply    --repo PATH --receipt PATH [--base REF] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge --version\n  bmerge --help\n"
+    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n"
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -91,6 +93,7 @@ priv fn empty_cli_args(mode: CliMode) -> CliArgs {
         to_ref: "",
         expected_current: "",
         dry_run: false,
+        all: false,
         json: false,
     }
 }
@@ -118,8 +121,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         .Apply
     } else if first == "rollback" {
         .Rollback
+    } else if first == "torture-check" {
+        .TortureCheck
     } else {
-        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check', 'bisect', 'plan', 'apply', or 'rollback')" }
+        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check', 'bisect', 'plan', 'apply', 'rollback', or 'torture-check')" }
     }
 
     let repo = ""
@@ -135,6 +140,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     let to_ref = ""
     let expected_current = ""
     let dry_run = false
+    let all = false
     let json = false
 
     let i: u64 = 1u64
@@ -144,6 +150,9 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
             return empty_cli_args(.Help)
         } else if arg == "--json" {
             json = true
+            i = i + 1u64
+        } else if arg == "--all" {
+            all = true
             i = i + 1u64
         } else if arg == "--dry-run" {
             dry_run = true
@@ -234,17 +243,20 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         }
     }
 
-    if repo.trim().is_empty() {
-        fail MergeError.InvalidInput { detail: "missing required --repo PATH" }
-    }
-
     match mode {
+        .TortureCheck | .Help | .Version => {},
         .Apply => {
+            if repo.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --repo PATH" }
+            }
             if receipt.trim().is_empty() {
                 fail MergeError.InvalidInput { detail: "missing required --receipt PATH" }
             }
         },
         .Rollback => {
+            if repo.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --repo PATH" }
+            }
             if to_ref.trim().is_empty() {
                 fail MergeError.InvalidInput { detail: "missing required --to SHA" }
             }
@@ -253,6 +265,9 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
             }
         },
         .Check | .Bisect | .Plan => {
+            if repo.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --repo PATH" }
+            }
             if base.trim().is_empty() {
                 fail MergeError.InvalidInput { detail: "missing required --base REF" }
             }
@@ -263,7 +278,6 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
                 fail MergeError.InvalidInput { detail: "missing required --gate-cmd \"...\"" }
             }
         },
-        .Help | .Version => {},
     }
 
     CliArgs {
@@ -281,6 +295,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         to_ref,
         expected_current,
         dry_run,
+        all,
         json,
     }
 }
@@ -418,6 +433,23 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
                 write_stdout(format_apply_human(receipt))
             }
             apply_exit_code(receipt.status)
+        },
+        .TortureCheck => {
+            let self_bin = try {
+                std.sys.Process.self_path()?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("bmerge warning: could not resolve self path (${kind.message()}); falling back to in-process race mode")
+                    ""
+                },
+            }
+            let report = run_torture_suite(self_bin)
+            if parsed.json {
+                write_stdout("${format_torture_json(report)}\n")
+            } else {
+                write_stdout(format_torture_human(report))
+            }
+            if report.all_passed { 0u8 } else { 1u8 }
         },
     }
 }

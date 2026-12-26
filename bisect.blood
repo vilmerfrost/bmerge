@@ -291,8 +291,10 @@ priv fn eval_subset(
             fail MergeError.IoFailed { detail: "failed to create temp dir: $msg ($path)" }
         },
     }
+    let tmp_path = tmp.path()
     defer std.r#test.TempDir.close_quiet(move tmp)
-    eval_uncached_into_mutex(cfg.ctx, cfg.gate_cmd, tmp.path(), cache, key, subset)?
+    defer remove_dir_force(tmp_path)
+    eval_uncached_into_mutex(cfg.ctx, cfg.gate_cmd, tmp_path, cache, key, subset)?
 }
 
 priv struct WorkerRepoMeta {
@@ -403,8 +405,9 @@ priv fn eval_subsets_parallel(
                 fail MergeError.IoFailed { detail: "failed to create wave temp dir: $msg ($path)" }
             },
         }
-        defer std.r#test.TempDir.close_quiet(move wave_tmp)
         let sandbox_root = wave_tmp.path()
+        defer std.r#test.TempDir.close_quiet(move wave_tmp)
+        defer remove_dir_force(sandbox_root)
 
         if cfg.jobs <= 1u64 || pending.len() == 1u64 {
             for p in pending {

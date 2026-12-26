@@ -331,30 +331,115 @@ priv struct CasRefUpdate {
     pub ref_name: str,
     pub new_sha: str,
     pub expected_old_sha: str,
+    pub rollback_ref: str,
+    pub rollback_sha: str,
     pub reflog_msg: str,
 }
 
-priv fn cas_update_ref(upd: CasRefUpdate) -> bool needs { std.sys.Process } fails { MergeError } {
-    let args: Vec<str> = [
-        "update-ref",
-        "-m",
-        upd.reflog_msg.clone(),
-        upd.ref_name.clone(),
-        upd.new_sha.clone(),
-        upd.expected_old_sha.clone(),
-    ]
-    let out = run_cmd_apply(git_cmd_apply(upd.repo_path, args))?
-    if exit_code_apply(out.status) == 0i64 {
-        return true
+priv fn append_str_bytes(mut buf: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    for i in 0u64..bs.len {
+        buf.push(bs[i])
     }
-    if resolve_commit_opt(upd.repo_path, upd.ref_name)? is .Some(actual_now) {
-        if actual_now != upd.expected_old_sha {
-            return false
+}
+
+priv fn run_update_ref_stdin_tx(
+    repo_path: str,
+    reflog_msg: str,
+    payload: Vec<u8>,
+) -> std.sys.Output needs { std.sys.Process } fails { MergeError } {
+    let cmd = git_cmd_apply(repo_path, ["update-ref", "--stdin", "-z", "-m", reflog_msg.clone()])
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed { detail: "failed to spawn git update-ref --stdin: $msg ($path)" }
+        },
+    }
+    let write_res = try std.sys.IoChild.write_all(mut child, payload.view_of())
+    std.sys.IoChild.close_stdin(mut child)
+    let out = try {
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed { detail: "failed to reap git update-ref --stdin: $msg ($path)" }
+        },
+    }
+    if write_res.is_err() && exit_code_apply(out.status) == 0i64 {
+        fail MergeError.IoFailed { detail: "failed to write payload to git update-ref --stdin" }
+    }
+    out
+}
+
+priv fn is_transient_ref_lock_err(detail: str) -> bool {
+    detail.contains("Unable to create")
+        || detail.contains(".lock")
+        || detail.contains("File exists")
+        || detail.contains("cannot lock ref")
+}
+
+priv fn cas_update_ref(upd: CasRefUpdate) -> bool needs { std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let max_attempts: u64 = 25u64
+    let attempt: u64 = 0u64
+
+    while attempt < max_attempts {
+        let out = if !upd.rollback_ref.is_empty() {
+            let payload: Vec<u8> = []
+            append_str_bytes(mut payload, "update ")
+            append_str_bytes(mut payload, upd.ref_name)
+            payload.push(0u8)
+            append_str_bytes(mut payload, upd.new_sha)
+            payload.push(0u8)
+            append_str_bytes(mut payload, upd.expected_old_sha)
+            payload.push(0u8)
+            append_str_bytes(mut payload, "update ")
+            append_str_bytes(mut payload, upd.rollback_ref)
+            payload.push(0u8)
+            append_str_bytes(mut payload, upd.rollback_sha)
+            payload.push(0u8)
+            payload.push(0u8)
+            run_update_ref_stdin_tx(upd.repo_path, upd.reflog_msg, payload)?
+        } else {
+            let args: Vec<str> = [
+                "update-ref",
+                "-m",
+                upd.reflog_msg.clone(),
+                upd.ref_name.clone(),
+                upd.new_sha.clone(),
+                upd.expected_old_sha.clone(),
+            ]
+            run_cmd_apply(git_cmd_apply(upd.repo_path, args))?
         }
+
+        if exit_code_apply(out.status) == 0i64 {
+            return true
+        }
+        if resolve_commit_opt(upd.repo_path, upd.ref_name)? is .Some(actual_now) {
+            if actual_now != upd.expected_old_sha {
+                return false
+            }
+        }
+        let detail = out.stderr.trim()
+        let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+        if attempt + 1u64 < max_attempts && is_transient_ref_lock_err(fallback) {
+            let sleep_ms = 5i64 + (attempt.to_i64() * 2i64)
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
+            attempt = attempt + 1u64
+            continue
+        }
+        fail MergeError.GitFailed { op: "update-ref (${upd.ref_name})", detail: fallback }
     }
-    let detail = out.stderr.trim()
-    let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
-    fail MergeError.GitFailed { op: "update-ref (${upd.ref_name})", detail: fallback }
+    false
 }
 
 priv fn build_refold_hint(
@@ -415,6 +500,11 @@ priv fn read_and_validate_receipt(receipt_path: str) -> TrainReceipt needs { std
             detail: "receipt base_commit is empty",
         }
     }
+    if receipt.final_tree_sha.trim().is_empty() {
+        fail MergeError.InvalidInput {
+            detail: "receipt final_tree_sha is empty",
+        }
+    }
 
     let sha_map = Map.new<str, str>()
     for entry in receipt.branch_shas {
@@ -446,13 +536,24 @@ priv fn read_and_validate_receipt(receipt_path: str) -> TrainReceipt needs { std
 /// 2. Receipt integrity & exact `branch_shas` verification (`REFUSED_STALE_BRANCH`),
 /// 3. Compare-and-Swap base verification (`REFUSED_BASE_MOVED`),
 /// 4. Clean merge-commit chain preserving every landed branch's history & verifying `final_tree_sha`,
-/// 5. Optional `--rollback-ref` snapshot + kernel-atomic `git update-ref <ref> <new> <old>`.
+/// 5. Single atomic git CAS transaction updating `--base` (and optional `--rollback-ref`).
 /// Never force-pushes and never modifies any worktree files.
 pub fn run_apply(
     repo_path: str,
     receipt_path: str,
     opts: ApplyOptions,
 ) -> ApplyReceipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    run_apply_with_off(repo_path, receipt_path, opts, is_bmerge_off())?
+}
+
+/// Thread-safe core apply implementation (`shareable` services only) taking an explicit
+/// `bmerge_off` flag so concurrent callers can run inside scoped worker forks.
+pub fn run_apply_with_off(
+    repo_path: str,
+    receipt_path: str,
+    opts: ApplyOptions,
+    bmerge_off: bool,
+) -> ApplyReceipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
     let start_ns = std.sys.Clock.now()
 
     if repo_path.trim().is_empty() {
@@ -463,7 +564,7 @@ pub fn run_apply(
     }
 
     // 1. Honor BMERGE_OFF=1 unconditionally before any ref or object work.
-    if is_bmerge_off() {
+    if bmerge_off {
         let base_label = if !opts.base_override.trim().is_empty() {
             opts.base_override.trim()
         } else {
@@ -620,10 +721,49 @@ pub fn run_apply(
         }
     }
 
-    // 5. Dry-run exits cleanly with zero ref mutations after passing all safety checks.
+    // 5. Speculatively fold land_branches in read-only merge-tree and verify exact `final_tree_sha`
+    // BEFORE creating any commits, returning dry-run, or mutating any refs.
+    let base_tree = run_git_apply_ok(
+        repo_path,
+        "rev-parse base tree",
+        ["rev-parse", "--verify", "${expected_base_sha}^{tree}"],
+    )?
+    let batch_size = receipt.land_branches.len()
+    let fold_tree = base_tree
+    let step_trees: Vec<str> = []
+    let step_included: Vec<bool> = []
+
+    for i in 0u64..batch_size {
+        let b = receipt.land_branches[i]
+        let b_sha = verified_shas[i]
+        if is_ancestor(repo_path, b_sha, expected_base_sha)? {
+            step_trees.push(fold_tree.clone())
+            step_included.push(false)
+            continue
+        }
+        let mb = compute_merge_base_apply(repo_path, expected_base_sha, b_sha)?
+        let next_tree = merge_tree_write(MergeTreeSpec {
+            repo_path: repo_path.clone(),
+            merge_base: mb,
+            acc_tree: fold_tree.clone(),
+            branch_sha: b_sha.clone(),
+            branch_name: b.clone(),
+        })?
+        fold_tree = next_tree.clone()
+        step_trees.push(move next_tree)
+        step_included.push(true)
+    }
+
+    let expected_tree = receipt.final_tree_sha.trim()
+    if fold_tree != expected_tree {
+        fail MergeError.InvalidInput {
+            detail: "tampered or mismatched receipt final_tree_sha: folded tree '$fold_tree' does not match receipt '$expected_tree'; zero refs changed",
+        }
+    }
+
+    // 6. Dry-run exits cleanly with zero ref mutations after passing ALL safety & tree checks.
     if opts.dry_run {
         let end_ns = std.sys.Clock.now()
-        let count = receipt.land_branches.len()
         return ApplyReceipt {
             schema_version: "bmerge.apply_receipt.v1",
             bmerge_version: version(),
@@ -638,7 +778,7 @@ pub fn run_apply(
             new_base_sha: "",
             rollback_sha: current_base_sha.clone(),
             rollback_ref: rollback_ref_clean,
-            final_tree_sha: receipt.final_tree_sha,
+            final_tree_sha: fold_tree,
             planned_branches: receipt.land_branches,
             landed_branches: [],
             commits_created: [],
@@ -646,40 +786,28 @@ pub fn run_apply(
             receipt_path: receipt_path.clone(),
             refold_hint: "",
             rollback_cmd: "",
-            message: "dry-run verified: $count branch(es) ready to land atomically on '$base_name' ($current_base_sha); zero refs changed",
+            message: "dry-run verified: $batch_size branch(es) ready to land atomically on '$base_name' ($current_base_sha); zero refs changed",
             elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
         }
     }
 
-    // 6. Build clean merge-commit sequence preserving every landed branch's full commit history.
-    let base_tree = run_git_apply_ok(
-        repo_path,
-        "rev-parse base tree",
-        ["rev-parse", "--verify", "${expected_base_sha}^{tree}"],
-    )?
+    // 7. Build clean merge-commit sequence preserving every landed branch's full commit history.
     let need_fallback_ident = !has_git_committer_ident(repo_path)?
     let cur_commit = expected_base_sha.clone()
-    let cur_tree = base_tree
     let commits_created: Vec<str> = []
-    let batch_size = receipt.land_branches.len()
 
     for i in 0u64..batch_size {
+        if !step_included[i] {
+            continue
+        }
         let b = receipt.land_branches[i]
         let b_sha = verified_shas[i]
         if is_ancestor(repo_path, b_sha, cur_commit)? {
             continue
         }
-        let mb = compute_merge_base_apply(repo_path, expected_base_sha, b_sha)?
-        let step_tree = merge_tree_write(MergeTreeSpec {
-            repo_path: repo_path.clone(),
-            merge_base: mb,
-            acc_tree: cur_tree.clone(),
-            branch_sha: b_sha.clone(),
-            branch_name: b.clone(),
-        })?
         let commit_sha = create_merge_commit(MergeCommitSpec {
             repo_path: repo_path.clone(),
-            tree_sha: step_tree.clone(),
+            tree_sha: step_trees[i].clone(),
             parent1: cur_commit.clone(),
             parent2: b_sha.clone(),
             branch_name: b.clone(),
@@ -688,34 +816,18 @@ pub fn run_apply(
             need_fallback_ident,
         })?
         cur_commit = commit_sha.clone()
-        cur_tree = step_tree
         commits_created.push(move commit_sha)
     }
 
-    // Verify rebuilt final tree matches the exact gate-verified tree from the plan receipt.
-    let expected_tree = receipt.final_tree_sha.trim()
-    if !expected_tree.is_empty() && cur_tree != expected_tree {
-        fail MergeError.GitFailed {
-            op: "verify final tree",
-            detail: "rebuilt tree '$cur_tree' does not match receipt final_tree_sha '$expected_tree'; zero refs changed",
-        }
-    }
-
-    // 7. Save rollback ref (when requested) and atomically CAS-update `--base`.
-    if !rollback_ref_clean.is_empty() {
-        let _ = run_git_apply_ok(
-            repo_path,
-            "update-ref rollback",
-            ["update-ref", "-m", "bmerge apply: save rollback ref", rollback_ref_clean.clone(), expected_base_sha.clone()],
-        )?
-    }
-
+    // 8. Atomically CAS-update `--base` AND optional `--rollback-ref` in one all-or-nothing git transaction.
     let reflog_msg = "bmerge apply: land $batch_size branch(es) onto $base_name"
     let updated = cas_update_ref(CasRefUpdate {
         repo_path: repo_path.clone(),
         ref_name: full_base_ref.clone(),
         new_sha: cur_commit.clone(),
         expected_old_sha: expected_base_sha.clone(),
+        rollback_ref: rollback_ref_clean.clone(),
+        rollback_sha: expected_base_sha.clone(),
         reflog_msg,
     })?
     if !updated {
@@ -735,7 +847,7 @@ pub fn run_apply(
             new_base_sha: "",
             rollback_sha: "",
             rollback_ref: rollback_ref_clean,
-            final_tree_sha: cur_tree,
+            final_tree_sha: fold_tree,
             planned_branches: receipt.land_branches,
             landed_branches: [],
             commits_created: [],
@@ -743,7 +855,7 @@ pub fn run_apply(
             receipt_path: receipt_path.clone(),
             refold_hint,
             rollback_cmd: "",
-            message: "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS update; zero base ref changes",
+            message: "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS update; zero ref changes",
             elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
         }
     }
@@ -764,7 +876,7 @@ pub fn run_apply(
         new_base_sha: cur_commit.clone(),
         rollback_sha: expected_base_sha.clone(),
         rollback_ref: rollback_ref_clean,
-        final_tree_sha: cur_tree,
+        final_tree_sha: fold_tree,
         planned_branches: receipt.land_branches.clone(),
         landed_branches: receipt.land_branches,
         commits_created,
@@ -900,6 +1012,8 @@ pub fn run_rollback(
         ref_name: full_base_ref.clone(),
         new_sha: target_sha.clone(),
         expected_old_sha: expected_sha.clone(),
+        rollback_ref: "",
+        rollback_sha: "",
         reflog_msg,
     })?
     if !updated {

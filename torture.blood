@@ -1,0 +1,1171 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct TortureCaseResult {
+    pub name: str,
+    pub passed: bool,
+    pub elapsed_ms: u64,
+    pub detail: str,
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TortureSuiteReport {
+    pub schema_version: str,
+    pub bmerge_version: str,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub total_count: u64,
+    pub all_passed: bool,
+    pub elapsed_ms: u64,
+    pub cases: Vec<TortureCaseResult>,
+}
+
+priv fn torture_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns {
+        return 0u64
+    }
+    (end_ns - start_ns) / 1_000_000u64
+}
+
+priv fn torture_exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn torture_assert(cond: bool, msg: str) fails { MergeError } {
+    if !cond {
+        fail MergeError.InvalidInput { detail: msg.clone() }
+    }
+}
+
+priv fn torture_run_cmd(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { MergeError } {
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, path, .. } => {
+            let m = kind.message()
+            fail MergeError.IoFailed { detail: "$m ($path)" }
+        },
+    }
+}
+
+priv fn torture_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { MergeError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = torture_run_cmd(cmd)?
+    if torture_exit_code(out.status) != 0i64 {
+        let d = out.stderr.trim()
+        let fb = if d.is_empty() { out.stdout.trim() } else { d }
+        fail MergeError.GitFailed { op: "torture git", detail: fb }
+    }
+    out.stdout
+}
+
+priv fn torture_git_exit(repo: str, args: Vec<str>) -> i64 needs { std.sys.Process } fails { MergeError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = torture_run_cmd(cmd)?
+    torture_exit_code(out.status)
+}
+
+priv fn torture_write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { MergeError } {
+    let parent_opt: Option<str> = try {
+        let p = std.path.parent(path)?
+        .Some(p)
+    } catch {
+        std.NotFound => .None,
+    }
+    if parent_opt is .Some(parent_dir) {
+        if !parent_dir.is_empty() && parent_dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            } catch {
+                std.sys.IoError { kind, path: p, .. } => {
+                    fail MergeError.IoFailed { detail: "make_dir_all '$p': ${kind.message()}" }
+                },
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { kind, path: p, .. } => {
+            fail MergeError.IoFailed { detail: "write '$p': ${kind.message()}" }
+        },
+    }
+}
+
+priv fn torture_write_text(repo: str, rel: str, content: str) needs { std.sys.Fs } fails { MergeError } {
+    let full = std.path.join(repo, rel)
+    torture_write_bytes(full, std.bytes.of_str(content))?
+}
+
+priv fn torture_read_text(path: str) -> str needs { std.sys.Fs } fails { MergeError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p, .. } => {
+            fail MergeError.IoFailed { detail: "read_text '$p': ${kind.message()}" }
+        },
+        std.Malformed { .. } => {
+            fail MergeError.InvalidInput { detail: "non-UTF-8 file '$path'" }
+        },
+    }
+}
+
+priv fn torture_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { MergeError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: p, .. } => {
+            fail MergeError.IoFailed { detail: "read '$p': ${kind.message()}" }
+        },
+    }
+}
+
+priv fn torture_make_temp(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { MergeError } {
+    try {
+        std.r#test.TempDir.with_prefix(prefix)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            fail MergeError.IoFailed { detail: "tempdir '$path': ${kind.message()}" }
+        },
+    }
+}
+
+priv fn torture_mkdir(path: str) needs { std.sys.Fs } fails { MergeError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path: p, .. } => {
+            fail MergeError.IoFailed { detail: "mkdir '$p': ${kind.message()}" }
+        },
+    }
+}
+
+priv fn torture_init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { MergeError } {
+    torture_mkdir(repo)?
+    let _ = torture_git(repo, ["init", "-b", "main"])?
+    let _ = torture_git(repo, ["config", "user.email", "torture@example.invalid"])?
+    let _ = torture_git(repo, ["config", "user.name", "bmerge-torture"])?
+    let _ = torture_git(repo, ["config", "commit.gpgsign", "false"])?
+    torture_write_text(repo, "shared.cfg", "base-config\n")?
+    torture_write_text(repo, "README.txt", "base repo\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "initial base"])?
+}
+
+priv struct FileSpec {
+    pub path: str,
+    pub content: str,
+}
+
+priv fn torture_add_main_branch(
+    repo: str,
+    branch: str,
+    file: FileSpec,
+) needs { std.sys.Fs, std.sys.Process } fails { MergeError } {
+    let _ = torture_git(repo, ["checkout", "-b", branch.clone(), "main"])?
+    torture_write_text(repo, file.path, file.content)?
+    let _ = torture_git(repo, ["add", file.path.clone()])?
+    let _ = torture_git(repo, ["commit", "-m", "commit on $branch"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+}
+
+priv fn torture_fsck_clean(repo: str) needs { std.sys.Process } fails { MergeError } {
+    let _ = torture_git(repo, ["fsck", "--full", "--strict"])?
+}
+
+priv fn torture_is_ancestor(repo: str, branch: str, tip: str) -> bool needs { std.sys.Process } fails { MergeError } {
+    torture_git_exit(repo, ["merge-base", "--is-ancestor", branch.clone(), tip.clone()])? == 0i64
+}
+
+priv fn torture_tree_has(repo: str, rev: str, path: str) -> bool needs { std.sys.Process } fails { MergeError } {
+    torture_git_exit(repo, ["cat-file", "-e", "$rev:$path"])? == 0i64
+}
+
+priv struct RaceOutcome {
+    pub exit_code: i64,
+    pub status: str,
+    pub new_base_sha: str,
+    pub landed_branch: str,
+    pub rollback_ref: str,
+    pub error_detail: str,
+}
+
+priv struct RaceWorkerSpec {
+    pub bmerge_bin: str,
+    pub repo: str,
+    pub receipt_path: str,
+    pub rollback_ref: str,
+}
+
+priv fn run_race_worker_process(
+    move spec: RaceWorkerSpec,
+    ready: std.sync.Atomic<u64>,
+) -> RaceOutcome needs { std.sys.Process } fails { MergeError } {
+    let _ = ready.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    while ready.load(std.sync.Ordering.Acquire) < 2u64 {}
+
+    let cmd = std.sys.command(spec.bmerge_bin)
+    std.sys.arg(mut cmd, "apply")
+    std.sys.arg(mut cmd, "--repo")
+    std.sys.arg(mut cmd, spec.repo)
+    std.sys.arg(mut cmd, "--receipt")
+    std.sys.arg(mut cmd, spec.receipt_path)
+    std.sys.arg(mut cmd, "--base")
+    std.sys.arg(mut cmd, "main")
+    std.sys.arg(mut cmd, "--rollback-ref")
+    std.sys.arg(mut cmd, spec.rollback_ref)
+    std.sys.arg(mut cmd, "--json")
+
+    let out = torture_run_cmd(cmd)?
+    let code = torture_exit_code(out.status)
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() {
+        return RaceOutcome {
+            exit_code: code,
+            status: "ERROR",
+            new_base_sha: "",
+            landed_branch: "",
+            rollback_ref: spec.rollback_ref.clone(),
+            error_detail: out.stderr.trim(),
+        }
+    }
+    let decoded = try {
+        std.json.decode<ApplyReceipt>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            return RaceOutcome {
+                exit_code: code,
+                status: "BAD_JSON",
+                new_base_sha: "",
+                landed_branch: "",
+                rollback_ref: spec.rollback_ref.clone(),
+                error_detail: out.stderr.trim(),
+            }
+        },
+    }
+    let first_landed = if decoded.landed_branches.is_empty() {
+        ""
+    } else {
+        decoded.landed_branches[0].clone()
+    }
+    RaceOutcome {
+        exit_code: code,
+        status: decoded.status,
+        new_base_sha: decoded.new_base_sha,
+        landed_branch: first_landed,
+        rollback_ref: spec.rollback_ref.clone(),
+        error_detail: out.stderr.trim(),
+    }
+}
+
+priv fn run_race_worker_inproc(
+    repo: str,
+    receipt_path: str,
+    rollback_ref: str,
+    ready: std.sync.Atomic<u64>,
+) -> RaceOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let _ = ready.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    while ready.load(std.sync.Ordering.Acquire) < 2u64 {}
+
+    let opts = ApplyOptions {
+        base_override: "main",
+        rollback_ref: rollback_ref.clone(),
+        refold_cmd: "",
+        dry_run: false,
+    }
+    let res = run_apply_with_off(repo, receipt_path, opts, false)?
+    let code = if res.status == "APPLIED" { 0i64 } else { 1i64 }
+    let first_landed = if res.landed_branches.is_empty() {
+        ""
+    } else {
+        res.landed_branches[0].clone()
+    }
+    RaceOutcome {
+        exit_code: code,
+        status: res.status,
+        new_base_sha: res.new_base_sha,
+        landed_branch: first_landed,
+        rollback_ref: rollback_ref.clone(),
+        error_detail: "",
+    }
+}
+
+/// Torture 1: Launch two concurrent `bmerge apply` processes targeting the exact same `base_sha`.
+/// Proves strictly one wins (`APPLIED`), the other cleanly returns `REFUSED_BASE_MOVED`, zero refs
+/// leak (even `--rollback-ref`), zero lost commits, and `git fsck --full --strict` is clean.
+pub fn run_torture_1_concurrent_cas_apply_race(
+    bmerge_bin: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let use_proc = !bmerge_bin.trim().is_empty()
+    let rounds: u64 = 3u64
+    let alpha_wins: u64 = 0u64
+    let beta_wins: u64 = 0u64
+
+    for r in 0u64..rounds {
+        let tmp = torture_make_temp("bmerge-torture1")?
+        let tmp_path = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        defer remove_dir_force(tmp_path)
+
+        let repo = std.path.join(tmp_path, "repo")
+        torture_init_repo(repo)?
+        let base_sha = torture_git(repo, ["rev-parse", "main"])?.trim()
+
+        torture_add_main_branch(repo, "lane-alpha", FileSpec { path: "alpha.txt", content: "alpha round $r\n" })?
+        torture_add_main_branch(repo, "lane-beta", FileSpec { path: "beta.txt", content: "beta round $r\n" })?
+
+        let receipt_a = std.path.join(tmp_path, "receipt_a.json")
+        let receipt_b = std.path.join(tmp_path, "receipt_b.json")
+        let plan_a = run_plan(repo, "main", ["lane-alpha"], "true", default_run_options(), receipt_a)?
+        let plan_b = run_plan(repo, "main", ["lane-beta"], "true", default_run_options(), receipt_b)?
+        torture_assert(plan_a.base_commit == base_sha && plan_b.base_commit == base_sha, "both receipts must target identical base_sha")?
+        torture_assert(plan_a.decision == "LAND_BATCH" && plan_b.decision == "LAND_BATCH", "both plans must be LAND_BATCH")?
+
+        // Rounds 0..1 use distinct rollback refs (proving loser touches 0 refs);
+        // Round 2 uses a shared rollback ref (stressing concurrent lock contention).
+        let rb_a = if r == 2u64 { "refs/bmerge/rollback/shared" } else { "refs/bmerge/rollback/alpha-$r" }
+        let rb_b = if r == 2u64 { "refs/bmerge/rollback/shared" } else { "refs/bmerge/rollback/beta-$r" }
+
+        let ready = std.sync.Atomic.new(0u64)
+        let out_a = RaceOutcome {
+            exit_code: -1i64,
+            status: "",
+            new_base_sha: "",
+            landed_branch: "",
+            rollback_ref: rb_a.clone(),
+            error_detail: "",
+        }
+        let out_b = RaceOutcome {
+            exit_code: -1i64,
+            status: "",
+            new_base_sha: "",
+            landed_branch: "",
+            rollback_ref: rb_b.clone(),
+            error_detail: "",
+        }
+
+        scope {
+            if use_proc {
+                let ta = fork {
+                    let s = RaceWorkerSpec {
+                        bmerge_bin: bmerge_bin.clone(),
+                        repo: repo.clone(),
+                        receipt_path: receipt_a.clone(),
+                        rollback_ref: rb_a.clone(),
+                    }
+                    run_race_worker_process(move s, ready)?
+                }
+                let tb = fork {
+                    let s = RaceWorkerSpec {
+                        bmerge_bin: bmerge_bin.clone(),
+                        repo: repo.clone(),
+                        receipt_path: receipt_b.clone(),
+                        rollback_ref: rb_b.clone(),
+                    }
+                    run_race_worker_process(move s, ready)?
+                }
+                let ra = std.tasks.Task.join(move ta)
+                let rb = std.tasks.Task.join(move tb)
+                match ra {
+                    .Ok(v) => { out_a = v },
+                    .Err(e) => { fail e },
+                }
+                match rb {
+                    .Ok(v) => { out_b = v },
+                    .Err(e) => { fail e },
+                }
+            } else {
+                let ta = fork {
+                    run_race_worker_inproc(repo.clone(), receipt_a.clone(), rb_a.clone(), ready)?
+                }
+                let tb = fork {
+                    run_race_worker_inproc(repo.clone(), receipt_b.clone(), rb_b.clone(), ready)?
+                }
+                let ra = std.tasks.Task.join(move ta)
+                let rb = std.tasks.Task.join(move tb)
+                match ra {
+                    .Ok(v) => { out_a = v },
+                    .Err(e) => { fail e },
+                }
+                match rb {
+                    .Ok(v) => { out_b = v },
+                    .Err(e) => { fail e },
+                }
+            }
+        }
+
+        let a_won = out_a.status == "APPLIED"
+        let b_won = out_b.status == "APPLIED"
+        let a_refused = out_a.status == "REFUSED_BASE_MOVED"
+        let b_refused = out_b.status == "REFUSED_BASE_MOVED"
+        torture_assert(
+            (a_won && b_refused) || (b_won && a_refused),
+            "round $r expected exactly 1 APPLIED + 1 REFUSED_BASE_MOVED, got a=${out_a.status}(rc=${out_a.exit_code},err=${out_a.error_detail}) b=${out_b.status}(rc=${out_b.exit_code},err=${out_b.error_detail})",
+        )?
+
+        let (winner, loser) = if a_won {
+            (move out_a, move out_b)
+        } else {
+            (move out_b, move out_a)
+        }
+        torture_assert(winner.exit_code == 0i64, "winner exit code must be 0")?
+        torture_assert(loser.exit_code == 1i64, "loser exit code must be 1")?
+        torture_assert(!winner.new_base_sha.is_empty(), "winner new_base_sha must be populated")?
+        torture_assert(loser.new_base_sha.is_empty(), "loser new_base_sha must be empty")?
+
+        if a_won {
+            alpha_wins = alpha_wins + 1u64
+        } else {
+            beta_wins = beta_wins + 1u64
+        }
+
+        let main_now = torture_git(repo, ["rev-parse", "main"])?.trim()
+        torture_assert(main_now == winner.new_base_sha, "main must equal winner new_base_sha")?
+
+        let win_branch = if a_won { "lane-alpha" } else { "lane-beta" }
+        let win_file = if a_won { "alpha.txt" } else { "beta.txt" }
+        let lose_branch = if a_won { "lane-beta" } else { "lane-alpha" }
+        let lose_file = if a_won { "beta.txt" } else { "alpha.txt" }
+
+        torture_assert(torture_is_ancestor(repo, win_branch, "main")?, "winner branch must be ancestor of main")?
+        torture_assert(torture_tree_has(repo, "main", win_file)?, "winner file must exist on main")?
+        torture_assert(!torture_is_ancestor(repo, lose_branch, "main")?, "loser branch must not be on main")?
+        torture_assert(!torture_tree_has(repo, "main", lose_file)?, "loser file must not exist on main")?
+
+        // Winner rollback ref must point to exact base_sha; distinct loser rollback ref must NOT exist!
+        let win_rb_sha = torture_git(repo, ["rev-parse", winner.rollback_ref.clone()])?.trim()
+        torture_assert(win_rb_sha == base_sha, "winner rollback_ref must point to old base_sha")?
+        if winner.rollback_ref != loser.rollback_ref {
+            let loser_rb_rc = torture_git_exit(repo, ["rev-parse", "--verify", loser.rollback_ref.clone()])?
+            torture_assert(loser_rb_rc != 0i64, "loser leaked rollback ref '${loser.rollback_ref}'")?
+        }
+
+        torture_fsck_clean(repo)?
+    }
+
+    let mode_label = if use_proc { "dual-process" } else { "dual-thread" }
+    "$rounds/$rounds $mode_label CAS races clean (alpha=$alpha_wins, beta=$beta_wins, 0 leaked refs, fsck clean)"
+}
+
+/// Torture 2: 6-branch batch containing binary NUL bytes, `git mv` rename, POSIX symlink,
+/// `chmod +x` executable script, file deletion, and normal code edit -> plan -> apply ->
+/// byte-for-byte verification -> atomic rollback to `old_base_sha`.
+pub fn run_torture_2_binary_rename_symlink_mode_batch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-torture2")?
+    let tmp_path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
+
+    let repo = std.path.join(tmp_path, "repo")
+    torture_init_repo(repo)?
+    torture_write_text(repo, "legacy_name.txt", "renamed payload content\n")?
+    torture_write_text(repo, "obsolete.txt", "to be deleted\n")?
+    torture_write_text(repo, "app.txt", "version=1\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "setup base fixtures"])?
+
+    let old_base_sha = torture_git(repo, ["rev-parse", "main"])?.trim()
+    let old_tree_sha = torture_git(repo, ["rev-parse", "main^{tree}"])?.trim()
+    let old_ls_tree = torture_git(repo, ["ls-tree", "-r", "main"])?
+
+    // (a) Real binary file with NUL bytes and arbitrary non-UTF-8 bytes (256 bytes: 0x00..0xFF).
+    let expected_bin: Vec<u8> = []
+    expected_bin.push(0x89u8)
+    expected_bin.push(0x50u8)
+    expected_bin.push(0x4Eu8)
+    expected_bin.push(0x47u8)
+    expected_bin.push(0x00u8)
+    expected_bin.push(0x0Du8)
+    expected_bin.push(0x0Au8)
+    expected_bin.push(0x1Au8)
+    expected_bin.push(0x00u8)
+    expected_bin.push(0xFFu8)
+    expected_bin.push(0xFEu8)
+    expected_bin.push(0x00u8)
+    for b in 0u64..256u64 {
+        expected_bin.push(b.to_u8())
+    }
+    let _ = torture_git(repo, ["checkout", "-b", "lane-binary", "main"])?
+    torture_write_bytes(std.path.join(repo, "assets/payload.bin"), expected_bin)?
+    let _ = torture_git(repo, ["add", "assets/payload.bin"])?
+    let _ = torture_git(repo, ["commit", "-m", "add binary file"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+
+    // (b) `git mv` file rename
+    let _ = torture_git(repo, ["checkout", "-b", "lane-rename", "main"])?
+    let _ = torture_git(repo, ["mv", "legacy_name.txt", "renamed_module.txt"])?
+    let _ = torture_git(repo, ["commit", "-m", "rename legacy file"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+
+    // (c) POSIX symlink
+    let _ = torture_git(repo, ["checkout", "-b", "lane-symlink", "main"])?
+    let link_path = std.path.join(repo, "app_link")
+    try {
+        std.sys.Fs.symlink("app.txt", link_path)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            fail MergeError.IoFailed { detail: "symlink '$path': ${kind.message()}" }
+        },
+    }
+    let _ = torture_git(repo, ["add", "app_link"])?
+    let _ = torture_git(repo, ["commit", "-m", "add POSIX symlink"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+
+    // (d) Executable script (`chmod +x`)
+    let _ = torture_git(repo, ["checkout", "-b", "lane-exec", "main"])?
+    let script_rel = "scripts/tool.sh"
+    let script_full = std.path.join(repo, script_rel)
+    torture_write_text(repo, script_rel, "#!/bin/sh\necho tool-ok\n")?
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "0755")
+    std.sys.arg(mut chmod_cmd, script_full)
+    let chmod_out = torture_run_cmd(chmod_cmd)?
+    torture_assert(torture_exit_code(chmod_out.status) == 0i64, "chmod 0755 failed")?
+    let _ = torture_git(repo, ["add", script_rel])?
+    let _ = torture_git(repo, ["commit", "-m", "add executable script"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+
+    // (e) File deletion
+    let _ = torture_git(repo, ["checkout", "-b", "lane-delete", "main"])?
+    let _ = torture_git(repo, ["rm", "obsolete.txt"])?
+    let _ = torture_git(repo, ["commit", "-m", "delete obsolete file"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+
+    // (f) Normal code edit
+    torture_add_main_branch(repo, "lane-code", FileSpec { path: "app.txt", content: "version=2\n" })?
+
+    let branches: Vec<str> = [
+        "lane-binary",
+        "lane-rename",
+        "lane-symlink",
+        "lane-exec",
+        "lane-delete",
+        "lane-code",
+    ]
+    let gate = "test -f assets/payload.bin && test -f renamed_module.txt && ! test -e legacy_name.txt && test -L app_link && test -x scripts/tool.sh && ! test -e obsolete.txt && grep -q 'version=2' app.txt"
+    let receipt_path = std.path.join(tmp_path, "plan-t2.json")
+
+    let plan = run_plan(repo, "main", branches, gate, default_run_options(), receipt_path)?
+    torture_assert(plan.decision == "LAND_BATCH", "expected LAND_BATCH for 6-branch special batch")?
+    torture_assert(plan.land_branches == branches, "expected all 6 branches landable")?
+
+    let applied = run_apply(repo, receipt_path, ApplyOptions {
+        base_override: "main",
+        rollback_ref: "refs/bmerge/rollback/t2",
+        refold_cmd: "",
+        dry_run: false,
+    })?
+    torture_assert(applied.status == "APPLIED", "expected APPLIED for torture 2")?
+    torture_assert(applied.final_tree_sha == plan.final_tree_sha, "applied final_tree_sha mismatch")?
+
+    // Materialize `main` into a fresh temp checkout to verify every byte, symlink, mode, rename, deletion!
+    let verify_dir = std.path.join(tmp_path, "verify_checkout")
+    let verify_idx = std.path.join(tmp_path, "verify_index")
+    torture_mkdir(verify_dir)?
+    let git_dir = torture_git(repo, ["rev-parse", "--absolute-git-dir"])?.trim()
+
+    let rt_cmd = std.sys.command("env")
+    std.sys.arg(mut rt_cmd, "GIT_INDEX_FILE=$verify_idx")
+    std.sys.arg(mut rt_cmd, "git")
+    std.sys.arg(mut rt_cmd, "--git-dir=$git_dir")
+    std.sys.arg(mut rt_cmd, "read-tree")
+    std.sys.arg(mut rt_cmd, "main")
+    let rt_out = torture_run_cmd(rt_cmd)?
+    torture_assert(torture_exit_code(rt_out.status) == 0i64, "verify read-tree failed")?
+
+    let co_cmd = std.sys.command("env")
+    std.sys.arg(mut co_cmd, "GIT_INDEX_FILE=$verify_idx")
+    std.sys.arg(mut co_cmd, "git")
+    std.sys.arg(mut co_cmd, "--git-dir=$git_dir")
+    std.sys.arg(mut co_cmd, "--work-tree=$verify_dir")
+    std.sys.arg(mut co_cmd, "checkout-index")
+    std.sys.arg(mut co_cmd, "-a")
+    std.sys.arg(mut co_cmd, "-f")
+    let co_out = torture_run_cmd(co_cmd)?
+    torture_assert(torture_exit_code(co_out.status) == 0i64, "verify checkout-index failed")?
+
+    // (a) Exact binary bytes including NULs
+    let actual_bin = torture_read_bytes(std.path.join(verify_dir, "assets/payload.bin"))?
+    torture_assert(actual_bin == expected_bin, "binary payload bytes did not match byte-for-byte")?
+
+    // (b) Rename preserved
+    torture_assert(torture_read_text(std.path.join(verify_dir, "renamed_module.txt"))? == "renamed payload content\n", "renamed file content mismatch")?
+    torture_assert(!torture_tree_has(repo, "main", "legacy_name.txt")?, "old renamed filename still present on main")?
+
+    // (c) Symlink target preserved (both git tree mode 120000 and POSIX readlink)
+    let ls_tree = torture_git(repo, ["ls-tree", "-r", "main"])?
+    torture_assert(ls_tree.contains("120000 blob ") && ls_tree.contains("\tapp_link"), "symlink mode 120000 missing in ls-tree")?
+    let link_target = try {
+        std.sys.Fs.read_link(std.path.join(verify_dir, "app_link"))?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            fail MergeError.IoFailed { detail: "read_link '$path': ${kind.message()}" }
+        },
+    }
+    torture_assert(link_target == "app.txt", "symlink target mismatch: got '$link_target'")?
+
+    // (d) Executable bit 0755 preserved (both git tree mode 100755 and POSIX st_mode)
+    torture_assert(ls_tree.contains("100755 blob ") && ls_tree.contains("\tscripts/tool.sh"), "executable mode 100755 missing in ls-tree")?
+    let tool_stat = try {
+        std.sys.Fs.stat(std.path.join(verify_dir, "scripts/tool.sh"))?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            fail MergeError.IoFailed { detail: "stat '$path': ${kind.message()}" }
+        },
+    }
+    torture_assert((tool_stat.mode & 0o111u16) != 0u16, "executable bit not set on checked-out scripts/tool.sh")?
+
+    // (e) Deletion preserved
+    torture_assert(!torture_tree_has(repo, "main", "obsolete.txt")?, "deleted file still present on main")?
+
+    // (f) Normal code edit preserved
+    torture_assert(torture_read_text(std.path.join(verify_dir, "app.txt"))? == "version=2\n", "code edit mismatch")?
+
+    torture_fsck_clean(repo)?
+
+    // Rollback and verify byte-for-byte restoration to old_base_sha!
+    let rb = run_rollback(repo, RollbackOptions {
+        base_ref: "main",
+        to_ref: old_base_sha.clone(),
+        expected_current: applied.new_base_sha.clone(),
+        dry_run: false,
+    })?
+    torture_assert(rb.status == "ROLLED_BACK", "expected ROLLED_BACK")?
+    torture_assert(torture_git(repo, ["rev-parse", "main"])?.trim() == old_base_sha, "main not restored to old_base_sha")?
+    torture_assert(torture_git(repo, ["rev-parse", "main^{tree}"])?.trim() == old_tree_sha, "main tree not restored byte-for-byte")?
+    torture_assert(torture_git(repo, ["ls-tree", "-r", "main"])? == old_ls_tree, "ls-tree after rollback mismatch")?
+    torture_fsck_clean(repo)?
+
+    "6/6 special modes verified (268B binary w/ NULs, rename, symlink 120000, exec 0755, delete, edit) + rollback restored exact tree"
+}
+
+/// Torture 3: 16-branch mixed chaos (11 clean + 1 text conflict + 2 poisons + 2 pairwise)
+/// with `--jobs 4` plan -> apply -> exact isolation with zero misblame & clean fsck.
+pub fn run_torture_3_16_branch_mixed_chaos() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-torture3")?
+    let tmp_path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
+
+    let repo = std.path.join(tmp_path, "repo")
+    torture_init_repo(repo)?
+
+    // 11 clean branches (clean-01 edits shared.cfg cleanly; clean-02..11 add independent modules)
+    torture_add_main_branch(repo, "clean-01", FileSpec { path: "shared.cfg", content: "clean-01 config update\n" })?
+    for i in 2u64..=11u64 {
+        let tag = if i < 10u64 { "0$i" } else { "$i" }
+        torture_add_main_branch(repo, "clean-$tag", FileSpec { path: "mod_$tag.txt", content: "OK clean-$tag\n" })?
+    }
+
+    // 1 text conflict branch against clean-01 on shared.cfg
+    torture_add_main_branch(repo, "conflict-01", FileSpec { path: "shared.cfg", content: "conflicting config update\n" })?
+
+    // 2 independent poison branches
+    torture_add_main_branch(repo, "poison-01", FileSpec { path: "mod_p1.txt", content: "POISON_ALPHA broken invariant\n" })?
+    torture_add_main_branch(repo, "poison-02", FileSpec { path: "mod_p2.txt", content: "POISON_BETA broken invariant\n" })?
+
+    // 2 pairwise interaction branches (A passes alone, B passes alone, A+B fails together)
+    torture_add_main_branch(repo, "pair-a", FileSpec { path: "pair_a.txt", content: "feature A\n" })?
+    torture_add_main_branch(repo, "pair-b", FileSpec { path: "pair_b.txt", content: "feature B\n" })?
+
+    // Interleaved 16-branch order (11 clean + 1 conflict + 2 poisons + 2 pairwise = 16)
+    let branches: Vec<str> = [
+        "clean-01",
+        "pair-a",
+        "clean-02",
+        "poison-01",
+        "clean-03",
+        "conflict-01",
+        "clean-04",
+        "clean-05",
+        "clean-06",
+        "pair-b",
+        "clean-07",
+        "poison-02",
+        "clean-08",
+        "clean-09",
+        "clean-10",
+        "clean-11",
+    ]
+    torture_assert(branches.len() == 16u64, "expected 16 candidate branches")?
+
+    let gate = r#"sh -c 'for f in mod_*.txt; do [ -f "$f" ] || continue; if grep -q POISON "$f"; then echo "FAIL: poison detected in $f" >&2; exit 1; fi; done; if [ -f pair_a.txt ] && [ -f pair_b.txt ]; then echo "INTERACTION: pair_a conflicts semantically with pair_b" >&2; exit 1; fi; exit 0'"#
+    let receipt_path = std.path.join(tmp_path, "plan-16.json")
+    let plan_opts = RunOptions {
+        jobs: 4u64,
+        bdiff_json_path: "",
+        depends_specs: [],
+    }
+
+    let plan = run_plan(repo, "main", branches, gate, plan_opts, receipt_path)?
+    torture_assert(plan.total_branches == 16u64, "expected total_branches == 16")?
+    torture_assert(plan.decision == "LAND_PARTIAL", "expected LAND_PARTIAL on 16-branch chaos")?
+    torture_assert(plan.status == "BISECT_COMPLETE", "expected BISECT_COMPLETE on 16-branch chaos")?
+
+    // Exact text conflict ejection pre-gate
+    torture_assert(plan.ejected_conflicts.len() == 1u64, "expected 1 text conflict")?
+    torture_assert(plan.ejected_conflicts[0].branch == "conflict-01", "expected conflict-01 ejected")?
+    torture_assert(plan.ejected_conflicts[0].files == ["shared.cfg"], "expected shared.cfg conflict file")?
+
+    // Exact 2 independent poisons
+    torture_assert(plan.poison_branches.len() == 2u64, "expected 2 poison branches")?
+    torture_assert(plan.poison_branches[0].branch == "poison-01", "expected poison-01 isolated")?
+    torture_assert(plan.poison_branches[1].branch == "poison-02", "expected poison-02 isolated")?
+
+    // Exact 1 pairwise interaction with zero misblame
+    torture_assert(plan.interactions.len() == 1u64, "expected 1 pairwise interaction")?
+    torture_assert(plan.interactions[0].kind == "PAIRWISE_INTERACTION", "expected PAIRWISE_INTERACTION kind")?
+    torture_assert(plan.interactions[0].branch_a == "pair-a", "expected pair-a in interaction")?
+    torture_assert(plan.interactions[0].branch_b == "pair-b", "expected pair-b in interaction")?
+
+    // Exact 11 clean branches
+    let expected_clean: Vec<str> = [
+        "clean-01",
+        "clean-02",
+        "clean-03",
+        "clean-04",
+        "clean-05",
+        "clean-06",
+        "clean-07",
+        "clean-08",
+        "clean-09",
+        "clean-10",
+        "clean-11",
+    ]
+    torture_assert(plan.land_branches == expected_clean, "expected exact 11 clean branches")?
+
+    // Apply atomically onto main
+    let applied = run_apply(repo, receipt_path, ApplyOptions {
+        base_override: "main",
+        rollback_ref: "refs/bmerge/rollback/t3",
+        refold_cmd: "",
+        dry_run: false,
+    })?
+    torture_assert(applied.status == "APPLIED", "expected APPLIED for 16-branch chaos")?
+    torture_assert(applied.commits_created.len() == 11u64, "expected 11 merge commits landed")?
+    torture_assert(applied.final_tree_sha == plan.final_tree_sha, "applied tree mismatch")?
+
+    // Prove all 11 clean branches landed and all 5 bad branches stayed out!
+    for cb in expected_clean {
+        torture_assert(torture_is_ancestor(repo, cb, "main")?, "clean branch '$cb' missing from main")?
+    }
+    let bad_branches: Vec<str> = ["conflict-01", "poison-01", "poison-02", "pair-a", "pair-b"]
+    for bb in bad_branches {
+        torture_assert(!torture_is_ancestor(repo, bb, "main")?, "bad branch '$bb' leaked onto main")?
+    }
+    torture_assert(torture_git(repo, ["show", "main:shared.cfg"])? == "clean-01 config update\n", "clean-01 shared.cfg mismatch")?
+
+    // Independently verify final main tree passes the gate!
+    let verify_ctx = open_repo(repo, "main", ["clean-01"])?
+    let main_tree = torture_git(repo, ["rev-parse", "main^{tree}"])?.trim()
+    let gate_check = run_gate_on_tree(verify_ctx, main_tree, gate)?
+    torture_assert(gate_check.passed, "final landed main tree failed gate verification")?
+
+    torture_fsck_clean(repo)?
+
+    "16 branches (--jobs 4): 11 clean landed, 1 conflict, 2 poisons, 1 pairwise (0 misblame), plan=${plan.total_ms}ms apply=${applied.elapsed_ms}ms gates=${plan.gate_runs_executed}, fsck clean"
+}
+
+/// Torture 4: Hostile gate crashes with signal (`SIGKILL` / `SIGABRT`), dumps 5+ MB noisy stderr,
+/// creates `chmod 000` read-only subdirs and temp files in cwd & `$TMPDIR` -> proves `bmerge` never
+/// crashes, leaks 0 temp dirs/worktrees, and leaves source repo byte-identical.
+pub fn run_torture_4_hostile_gate_crash_and_cleanup() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-torture4")?
+    let tmp_path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
+
+    let repo = std.path.join(tmp_path, "repo")
+    let isolated_tmp = std.path.join(tmp_path, "isolated_tmp")
+    torture_init_repo(repo)?
+    torture_mkdir(isolated_tmp)?
+
+    torture_add_main_branch(repo, "lane-1", FileSpec { path: "mod_1.txt", content: "branch 1\n" })?
+    torture_add_main_branch(repo, "lane-2", FileSpec { path: "mod_2.txt", content: "branch 2\n" })?
+
+    // Dirty tracked edit + untracked file in source repo
+    torture_write_text(repo, "README.txt", "dirty developer edit during hostile gate\n")?
+    torture_write_text(repo, "local_dirty.tmp", "untracked local notes\n")?
+
+    let head_before = torture_git(repo, ["rev-parse", "HEAD"])?
+    let refs_before = torture_git(repo, ["for-each-ref"])?
+    let status_before = torture_git(repo, ["status", "--porcelain"])?
+    let wt_before = torture_git(repo, ["worktree", "list"])?
+    let readme_before = torture_read_text(std.path.join(repo, "README.txt"))?
+    let dirty_before = torture_read_text(std.path.join(repo, "local_dirty.tmp"))?
+
+    // Hostile gate A: creates chmod 000/555 locked dirs, leaves temp debris in cwd & $TMPDIR, kills itself with SIGKILL!
+    let gate_sigkill = r#"mkdir -p ro_trap/nested && echo junk > ro_trap/nested/file.tmp && chmod 555 ro_trap/nested && chmod 000 ro_trap && echo debris > "$TMPDIR/hostile_debris.tmp" && kill -9 $$"#
+
+    // Hostile gate B: dumps 5+ MB noisy stderr (with non-UTF-8 bytes), drops temp files, kills itself with SIGABRT!
+    let gate_5mb_abort = r#"python3 -c 'import os, signal, sys; open("leftover_in_worktree.tmp", "w").write("junk"); open(os.path.join(os.environ.get("TMPDIR", "/tmp"), "leftover_in_tmp.tmp"), "w").write("junk"); chunk = b"\xff\xfeHOSTILE_STDERR_NOISE_LINE_0123456789\n" * 2048; [sys.stderr.buffer.write(chunk) for _ in range(70)]; sys.stderr.buffer.flush(); os.kill(os.getpid(), signal.SIGABRT)'"#
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", isolated_tmp)
+
+        let rep_a = run_bisect(repo, "main", ["lane-1", "lane-2"], gate_sigkill, RunOptions {
+            jobs: 2u64,
+            bdiff_json_path: "",
+            depends_specs: [],
+        })?
+        torture_assert(rep_a.status == "BISECT_COMPLETE", "expected BISECT_COMPLETE on SIGKILL hostile gate")?
+        torture_assert(rep_a.clean_branches.is_empty(), "expected 0 clean branches on always-crashing gate")?
+        torture_assert(rep_a.poison_branches.len() == 2u64, "expected 2 poison branches on SIGKILL gate")?
+
+        let leak_a = try {
+            std.sys.Fs.list(isolated_tmp)?
+        } catch {
+            std.sys.IoError { kind, path, .. } => {
+                fail MergeError.IoFailed { detail: "list '$path': ${kind.message()}" }
+            },
+        }
+        torture_assert(leak_a.is_empty(), "leaked ${leak_a.len()} temp entry(ies) after SIGKILL + chmod 000 hostile gate")?
+
+        let rep_b = run_check(repo, "main", ["lane-1"], gate_5mb_abort, default_run_options())?
+        torture_assert(rep_b.status == "BATCH_RED", "expected BATCH_RED on 5MB stderr + SIGABRT gate")?
+        torture_assert(!rep_b.failure_snippet.is_empty(), "expected non-empty failure snippet on 5MB stderr gate")?
+        torture_assert(rep_b.failure_snippet.len() <= 512u64, "failure snippet was not bounded (${rep_b.failure_snippet.len()} bytes)")?
+
+        let leak_b = try {
+            std.sys.Fs.list(isolated_tmp)?
+        } catch {
+            std.sys.IoError { kind, path, .. } => {
+                fail MergeError.IoFailed { detail: "list '$path': ${kind.message()}" }
+            },
+        }
+        torture_assert(leak_b.is_empty(), "leaked ${leak_b.len()} temp entry(ies) after 5MB stderr + SIGABRT gate")?
+    }
+
+    // Verify source repo is 100% byte-identical and 0 leaked git worktrees!
+    torture_assert(torture_git(repo, ["rev-parse", "HEAD"])? == head_before, "HEAD mutated by hostile gate")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "refs mutated by hostile gate")?
+    torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "status mutated by hostile gate")?
+    torture_assert(torture_git(repo, ["worktree", "list"])? == wt_before, "worktree list mutated by hostile gate")?
+    torture_assert(torture_read_text(std.path.join(repo, "README.txt"))? == readme_before, "dirty README.txt mutated")?
+    torture_assert(torture_read_text(std.path.join(repo, "local_dirty.tmp"))? == dirty_before, "untracked file mutated")?
+    torture_fsck_clean(repo)?
+
+    "SIGKILL+chmod000 & 5.4MB-stderr+SIGABRT handled cleanly (0 leaked temp dirs/worktrees, source repo byte-identical)"
+}
+
+/// Torture 5: (a) truncated & corrupt JSON receipts, (b) tampered `final_tree_sha` (wrong SHA & empty),
+/// (c) `bmerge rollback` when `main` was advanced after apply -> ALL refused cleanly with 0 ref mutations.
+pub fn run_torture_5_tampered_receipt_and_rollback_cas() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-torture5")?
+    let tmp_path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
+
+    let repo = std.path.join(tmp_path, "repo")
+    torture_init_repo(repo)?
+    torture_add_main_branch(repo, "lane-1", FileSpec { path: "mod_1.txt", content: "OK 1\n" })?
+    torture_add_main_branch(repo, "lane-2", FileSpec { path: "mod_2.txt", content: "OK 2\n" })?
+
+    let old_base_sha = torture_git(repo, ["rev-parse", "main"])?.trim()
+    let base_tree_sha = torture_git(repo, ["rev-parse", "main^{tree}"])?.trim()
+    let valid_path = std.path.join(tmp_path, "valid.json")
+    let valid_plan = run_plan(repo, "main", ["lane-1", "lane-2"], "true", default_run_options(), valid_path)?
+    let valid_raw = torture_read_text(valid_path)?
+    let refs_before = torture_git(repo, ["for-each-ref"])?
+
+    // (a1) Truncated JSON receipt
+    let half = valid_raw.floor_char_boundary(valid_raw.len() / 2u64)
+    let trunc_path = std.path.join(tmp_path, "truncated.json")
+    torture_write_bytes(trunc_path, std.bytes.of_str(valid_raw[0..half].clone()))?
+    let r_trunc = try run_apply(repo, trunc_path, default_apply_options())
+    torture_assert(r_trunc.is_err(), "truncated JSON receipt must be rejected")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "refs mutated on truncated receipt")?
+
+    // (a2) Corrupt JSON receipt
+    let corrupt_path = std.path.join(tmp_path, "corrupt.json")
+    torture_write_bytes(corrupt_path, std.bytes.of_str("{not_valid_json: [1, 2"))?
+    let r_corrupt = try run_apply(repo, corrupt_path, default_apply_options())
+    torture_assert(r_corrupt.is_err(), "corrupt JSON receipt must be rejected")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "refs mutated on corrupt receipt")?
+
+    // (b1) Receipt with tampered `final_tree_sha` (valid tree SHA that does NOT match folded branches!)
+    let tampered_wrong = valid_plan.clone()
+    tampered_wrong.final_tree_sha = base_tree_sha
+    let tampered_wrong_path = std.path.join(tmp_path, "tampered_wrong_tree.json")
+    write_receipt_atomic(tampered_wrong_path, tampered_wrong)?
+
+    let rb_tamper_opts = ApplyOptions {
+        base_override: "main",
+        rollback_ref: "refs/bmerge/rollback/must-not-exist",
+        refold_cmd: "",
+        dry_run: false,
+    }
+    let r_wrong = try run_apply(repo, tampered_wrong_path, rb_tamper_opts)
+    torture_assert(r_wrong.is_err(), "tampered final_tree_sha receipt must be rejected")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "refs mutated on tampered final_tree_sha")?
+
+    // Dry-run must ALSO reject tampered final_tree_sha!
+    let r_wrong_dry = try run_apply(repo, tampered_wrong_path, ApplyOptions {
+        base_override: "main",
+        rollback_ref: "",
+        refold_cmd: "",
+        dry_run: true,
+    })
+    torture_assert(r_wrong_dry.is_err(), "dry-run must also reject tampered final_tree_sha")?
+
+    // (b2) Receipt with empty `final_tree_sha`
+    let tampered_empty = valid_plan
+    tampered_empty.final_tree_sha = ""
+    let tampered_empty_path = std.path.join(tmp_path, "tampered_empty_tree.json")
+    write_receipt_atomic(tampered_empty_path, tampered_empty)?
+    let r_empty = try run_apply(repo, tampered_empty_path, default_apply_options())
+    torture_assert(r_empty.is_err(), "empty final_tree_sha receipt must be rejected")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "refs mutated on empty final_tree_sha")?
+
+    // (c) Apply legitimate receipt, advance main, then attempt rollback -> MUST be refused by CAS!
+    let applied = run_apply(repo, valid_path, default_apply_options())?
+    torture_assert(applied.status == "APPLIED", "valid receipt apply failed")?
+    let landed_sha = applied.new_base_sha
+
+    // Advance main with a new post-apply commit (using commit-tree + update-ref so worktree stays clean).
+    let post_commit = torture_git(repo, [
+        "-c", "commit.gpgsign=false",
+        "commit-tree", "${landed_sha}^{tree}",
+        "-p", landed_sha.clone(),
+        "-m", "post-apply advance on main",
+    ])?.trim()
+    let _ = torture_git(repo, ["update-ref", "refs/heads/main", post_commit.clone(), landed_sha.clone()])?
+
+    let refs_after_advance = torture_git(repo, ["for-each-ref"])?
+    let rb = run_rollback(repo, RollbackOptions {
+        base_ref: "main",
+        to_ref: old_base_sha,
+        expected_current: landed_sha,
+        dry_run: false,
+    })?
+    torture_assert(rb.status == "REFUSED_BASE_MOVED", "rollback after post-apply advance must return REFUSED_BASE_MOVED")?
+    torture_assert(rb.old_base_sha == post_commit, "rollback old_base_sha should report current advanced SHA")?
+    torture_assert(rb.new_base_sha.is_empty(), "refused rollback new_base_sha must be empty")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_after_advance, "refs mutated on refused rollback")?
+    torture_fsck_clean(repo)?
+
+    "truncated/corrupt JSON, wrong/empty final_tree_sha (apply+dry-run), and moved-main rollback all refused with 0 ref mutations"
+}
+
+/// Torture 6: Source repo has uncommitted tracked edits, staged index changes, and untracked files ->
+/// runs `plan`, `BMERGE_OFF=1` apply/rollback, real `apply`, and real `rollback` -> proves all three
+/// dirty states remain 100% untouched throughout!
+pub fn run_torture_6_dirty_worktree_and_bmerge_off() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-torture6")?
+    let tmp_path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
+
+    let repo = std.path.join(tmp_path, "repo")
+    torture_init_repo(repo)?
+    torture_write_text(repo, "tracked_edit.txt", "original tracked\n")?
+    torture_write_text(repo, "staged_file.txt", "original staged\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "add dirty-test base files"])?
+
+    torture_add_main_branch(repo, "lane-1", FileSpec { path: "mod_1.txt", content: "OK 1\n" })?
+    torture_add_main_branch(repo, "lane-2", FileSpec { path: "mod_2.txt", content: "OK 2\n" })?
+
+    let old_main = torture_git(repo, ["rev-parse", "main"])?.trim()
+
+    // Create ALL THREE dirty states simultaneously in the source repo!
+    // 1. Uncommitted tracked edit (unstaged)
+    torture_write_text(repo, "tracked_edit.txt", "uncommitted local modification\n")?
+    // 2. Staged index change (`git add`) + distinct staged blob
+    torture_write_text(repo, "staged_file.txt", "staged index change content\n")?
+    let _ = torture_git(repo, ["add", "staged_file.txt"])?
+    // 3. Untracked file
+    torture_write_text(repo, "untracked_notes.txt", "untracked developer scratch\n")?
+
+    let tracked_before = torture_read_text(std.path.join(repo, "tracked_edit.txt"))?
+    let staged_wt_before = torture_read_text(std.path.join(repo, "staged_file.txt"))?
+    let staged_blob_before = torture_git(repo, ["cat-file", "blob", ":staged_file.txt"])?
+    let staged_ls_before = torture_git(repo, ["ls-files", "-s", "staged_file.txt"])?
+    let untracked_before = torture_read_text(std.path.join(repo, "untracked_notes.txt"))?
+    let status_before = torture_git(repo, ["status", "--porcelain"])?
+    let refs_before = torture_git(repo, ["for-each-ref"])?
+
+    // 1. `plan` (read-only)
+    let receipt_path = std.path.join(tmp_path, "plan-t6.json")
+    let plan = run_plan(repo, "main", ["lane-1", "lane-2"], "true", default_run_options(), receipt_path)?
+    torture_assert(plan.decision == "LAND_BATCH", "expected LAND_BATCH in torture 6")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "plan mutated refs")?
+    torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "plan mutated status")?
+    torture_assert(torture_read_text(std.path.join(repo, "tracked_edit.txt"))? == tracked_before, "plan mutated tracked edit")?
+    torture_assert(torture_git(repo, ["cat-file", "blob", ":staged_file.txt"])? == staged_blob_before, "plan mutated staged index")?
+    torture_assert(torture_read_text(std.path.join(repo, "untracked_notes.txt"))? == untracked_before, "plan mutated untracked file")?
+
+    // 2. `BMERGE_OFF=1` blocks both apply & rollback with zero mutations
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BMERGE_OFF", "1")
+        let off_apply = run_apply(repo, receipt_path, default_apply_options())?
+        torture_assert(off_apply.status == "REFUSED_OFF", "expected REFUSED_OFF on apply with BMERGE_OFF=1")?
+        let off_rb = run_rollback(repo, RollbackOptions {
+            base_ref: "main",
+            to_ref: old_main.clone(),
+            expected_current: old_main.clone(),
+            dry_run: false,
+        })?
+        torture_assert(off_rb.status == "REFUSED_OFF", "expected REFUSED_OFF on rollback with BMERGE_OFF=1")?
+    }
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "BMERGE_OFF=1 mutated refs")?
+    torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "BMERGE_OFF=1 mutated status")?
+
+    // 3. Real `apply` updates `main` ref while leaving tracked edits, staged index, and untracked files untouched!
+    let applied = run_apply(repo, receipt_path, ApplyOptions {
+        base_override: "main",
+        rollback_ref: "refs/bmerge/rollback/t6",
+        refold_cmd: "",
+        dry_run: false,
+    })?
+    torture_assert(applied.status == "APPLIED", "expected APPLIED in torture 6")?
+    torture_assert(torture_git(repo, ["rev-parse", "main"])?.trim() == applied.new_base_sha, "main did not advance on apply")?
+    torture_assert(torture_read_text(std.path.join(repo, "tracked_edit.txt"))? == tracked_before, "apply clobbered tracked edit")?
+    torture_assert(torture_read_text(std.path.join(repo, "staged_file.txt"))? == staged_wt_before, "apply clobbered staged file on disk")?
+    torture_assert(torture_git(repo, ["cat-file", "blob", ":staged_file.txt"])? == staged_blob_before, "apply clobbered staged index blob")?
+    torture_assert(torture_git(repo, ["ls-files", "-s", "staged_file.txt"])? == staged_ls_before, "apply clobbered staged index entry")?
+    torture_assert(torture_read_text(std.path.join(repo, "untracked_notes.txt"))? == untracked_before, "apply clobbered untracked file")?
+
+    // 4. Real `rollback` restores `main` to `old_main` while keeping ALL THREE dirty states byte-identical!
+    let rb = run_rollback(repo, RollbackOptions {
+        base_ref: "main",
+        to_ref: old_main.clone(),
+        expected_current: applied.new_base_sha,
+        dry_run: false,
+    })?
+    torture_assert(rb.status == "ROLLED_BACK", "expected ROLLED_BACK in torture 6")?
+    torture_assert(torture_git(repo, ["rev-parse", "main"])?.trim() == old_main, "rollback did not restore main")?
+    torture_assert(torture_read_text(std.path.join(repo, "tracked_edit.txt"))? == tracked_before, "rollback clobbered tracked edit")?
+    torture_assert(torture_read_text(std.path.join(repo, "staged_file.txt"))? == staged_wt_before, "rollback clobbered staged file on disk")?
+    torture_assert(torture_git(repo, ["cat-file", "blob", ":staged_file.txt"])? == staged_blob_before, "rollback clobbered staged index blob")?
+    torture_assert(torture_git(repo, ["ls-files", "-s", "staged_file.txt"])? == staged_ls_before, "rollback clobbered staged index entry")?
+    torture_assert(torture_read_text(std.path.join(repo, "untracked_notes.txt"))? == untracked_before, "rollback clobbered untracked file")?
+    torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "status after rollback differed from pre-plan snapshot")?
+    torture_fsck_clean(repo)?
+
+    "plan, BMERGE_OFF=1, apply, and rollback preserved tracked edit + staged index blob + untracked file 100% untouched"
+}
+
+priv fn record_case(
+    name: str,
+    start_ns: u64,
+    end_ns: u64,
+    move res: Result<str, MergeError>,
+) -> TortureCaseResult {
+    let ms = torture_elapsed_ms(start_ns, end_ns)
+    match res {
+        .Ok(detail) => TortureCaseResult {
+            name: name.clone(),
+            passed: true,
+            elapsed_ms: ms,
+            detail,
+            error: "",
+        },
+        .Err(err) => TortureCaseResult {
+            name: name.clone(),
+            passed: false,
+            elapsed_ms: ms,
+            detail: "",
+            error: err.describe(),
+        },
+    }
+}
+
+/// Runs all 6 adversarial torture & concurrency stress tests against disposable temp git repos.
+pub fn run_torture_suite(
+    bmerge_bin: str,
+) -> TortureSuiteReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let suite_start = std.sys.Clock.now()
+    let cases: Vec<TortureCaseResult> = []
+
+    let t1_start = std.sys.Clock.now()
+    let r1 = try run_torture_1_concurrent_cas_apply_race(bmerge_bin)
+    let t1_end = std.sys.Clock.now()
+    cases.push(record_case("torture_1_concurrent_cas_apply_race", t1_start, t1_end, move r1))
+
+    let t2_start = std.sys.Clock.now()
+    let r2 = try run_torture_2_binary_rename_symlink_mode_batch()
+    let t2_end = std.sys.Clock.now()
+    cases.push(record_case("torture_2_binary_rename_symlink_mode_batch", t2_start, t2_end, move r2))
+
+    let t3_start = std.sys.Clock.now()
+    let r3 = try run_torture_3_16_branch_mixed_chaos()
+    let t3_end = std.sys.Clock.now()
+    cases.push(record_case("torture_3_16_branch_mixed_chaos", t3_start, t3_end, move r3))
+
+    let t4_start = std.sys.Clock.now()
+    let r4 = try run_torture_4_hostile_gate_crash_and_cleanup()
+    let t4_end = std.sys.Clock.now()
+    cases.push(record_case("torture_4_hostile_gate_crash_and_cleanup", t4_start, t4_end, move r4))
+
+    let t5_start = std.sys.Clock.now()
+    let r5 = try run_torture_5_tampered_receipt_and_rollback_cas()
+    let t5_end = std.sys.Clock.now()
+    cases.push(record_case("torture_5_tampered_receipt_and_rollback_cas", t5_start, t5_end, move r5))
+
+    let t6_start = std.sys.Clock.now()
+    let r6 = try run_torture_6_dirty_worktree_and_bmerge_off()
+    let t6_end = std.sys.Clock.now()
+    cases.push(record_case("torture_6_dirty_worktree_and_bmerge_off", t6_start, t6_end, move r6))
+
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    for c in cases {
+        if c.passed {
+            passed_count = passed_count + 1u64
+        } else {
+            failed_count = failed_count + 1u64
+        }
+    }
+    let total_count = cases.len()
+    let suite_end = std.sys.Clock.now()
+
+    TortureSuiteReport {
+        schema_version: "bmerge.torture_report.v1",
+        bmerge_version: version(),
+        passed_count,
+        failed_count,
+        total_count,
+        all_passed: failed_count == 0u64 && passed_count == total_count,
+        elapsed_ms: torture_elapsed_ms(suite_start, suite_end),
+        cases,
+    }
+}
+
+pub fn format_torture_json(report: TortureSuiteReport) -> str {
+    let compact = std.json.encode<TortureSuiteReport>(report)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_torture_human(report: TortureSuiteReport) -> str {
+    let verdict = if report.all_passed { "PASS" } else { "FAIL" }
+    let out = "bmerge torture-check: ${report.passed_count}/${report.total_count} $verdict (${report.elapsed_ms} ms)\n"
+    for c in report.cases {
+        if c.passed {
+            out.push("  [PASS] ${c.name} (${c.elapsed_ms} ms) — ${c.detail}\n")
+        } else {
+            out.push("  [FAIL] ${c.name} (${c.elapsed_ms} ms) — ${c.error}\n")
+        }
+    }
+    out
+}

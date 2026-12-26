@@ -285,10 +285,19 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
     }
 }
 
-priv fn make_failure_snippet(stdout: str, stderr: str) -> str {
+priv fn clip_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+priv fn make_failure_snippet(status: std.sys.Exit, stdout: str, stderr: str) -> str {
+    let sample_cap: u64 = 4096u64
     let full = ""
-    let err_trim = stderr.trim()
-    let out_trim = stdout.trim()
+    let err_trim = clip_prefix(stderr, sample_cap).trim()
+    let out_trim = clip_prefix(stdout, sample_cap).trim()
     if !err_trim.is_empty() {
         full.push(err_trim)
     }
@@ -299,7 +308,11 @@ priv fn make_failure_snippet(stdout: str, stderr: str) -> str {
         full.push(out_trim)
     }
     if full.is_empty() {
-        return "gate command exited with non-zero status (no output)"
+        return match status {
+            .Signal { number } => "gate command terminated by signal $number",
+            .Code { code } => "gate command exited with status $code (no output)",
+            .Unknown => "gate command exited with non-zero status (no output)",
+        }
     }
     let max_bytes: u64 = 480u64
     if full.len() <= max_bytes {
@@ -308,6 +321,48 @@ priv fn make_failure_snippet(stdout: str, stderr: str) -> str {
     let cut = full.floor_char_boundary(max_bytes)
     let prefix = full[0..cut].clone()
     "${prefix}..."
+}
+
+/// Removes a temporary directory tree forcefully, repairing restrictive permissions (e.g. `chmod 000`
+/// or `chmod 555` files/directories created by a hostile gate command) so zero temp directories leak.
+pub fn remove_dir_force(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return
+    }
+    let removed = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if removed {
+        return
+    }
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "-R")
+    std.sys.arg(mut chmod_cmd, "u+rwx")
+    std.sys.arg(mut chmod_cmd, dir)
+    let chmod_ran = try {
+        let _ = std.sys.Process.run(chmod_cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if chmod_ran || !chmod_ran {
+        let retry_ok = try {
+            std.sys.Fs.remove_tree(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = retry_ok
+    }
 }
 
 priv fn run_env_git(index_path: str, git_dir: str, extra_args: Vec<str>, op: str) needs { std.sys.Process } fails { MergeError } {
@@ -343,9 +398,13 @@ pub fn run_gate_on_tree_in_root(
     let job_dir = std.path.join(sandbox_root, "job-$uid")
     let index_path = std.path.join(job_dir, "index")
     let work_dir = std.path.join(job_dir, "work")
+    let gate_tmp = std.path.join(job_dir, "tmp")
+
+    defer remove_dir_force(job_dir)
 
     try {
         std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.Fs.make_dir_all(gate_tmp)?
     } catch {
         std.sys.IoError { kind, path, .. } => {
             let msg = kind.message()
@@ -360,7 +419,9 @@ pub fn run_gate_on_tree_in_root(
     run_env_git(index_path, ctx.git_dir, checkout_args, "checkout-index")?
 
     let start_ns = std.sys.Clock.now()
-    let cmd = std.sys.command("/bin/sh")
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "TMPDIR=$gate_tmp")
+    std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
     std.sys.in_dir(mut cmd, work_dir)
@@ -372,7 +433,7 @@ pub fn run_gate_on_tree_in_root(
     let snippet = if passed {
         ""
     } else {
-        make_failure_snippet(out.stdout, out.stderr)
+        make_failure_snippet(out.status, out.stdout, out.stderr)
     }
 
     GateOutcome {
@@ -405,7 +466,9 @@ pub fn run_gate_on_tree(
             fail MergeError.IoFailed { detail: "failed to create temp dir: $msg ($path)" }
         },
     }
+    let tmp_path = tmp.path()
     defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
 
-    run_gate_on_tree_in_root(ctx, tree_sha, gate_cmd, tmp.path())?
+    run_gate_on_tree_in_root(ctx, tree_sha, gate_cmd, tmp_path)?
 }

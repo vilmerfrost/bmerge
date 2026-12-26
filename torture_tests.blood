@@ -1,0 +1,55 @@
+namespace bmerge
+
+test "torture_1_concurrent_cas_apply_race" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_1_concurrent_cas_apply_race("")?
+        assert(detail.contains("CAS races clean"))
+    }
+}
+
+test "torture_2_binary_rename_symlink_mode_batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_2_binary_rename_symlink_mode_batch()?
+        assert(detail.contains("6/6 special modes verified"))
+    }
+}
+
+test "torture_3_16_branch_mixed_chaos" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_3_16_branch_mixed_chaos()?
+        assert(detail.contains("11 clean landed"))
+    }
+}
+
+test "torture_4_hostile_gate_crash_and_cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_4_hostile_gate_crash_and_cleanup()?
+        assert(detail.contains("0 leaked temp dirs/worktrees"))
+    }
+}
+
+test "torture_5_tampered_receipt_and_rollback_cas" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_5_tampered_receipt_and_rollback_cas()?
+        assert(detail.contains("0 ref mutations"))
+    }
+}
+
+test "torture_6_dirty_worktree_and_bmerge_off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_6_dirty_worktree_and_bmerge_off()?
+        assert(detail.contains("100% untouched"))
+    }
+}
+
+test "cli_arg_parsing_supports_torture_check_flags" {
+    let basic = parse_cli_args(["torture-check"])?
+    assert(basic.mode == .TortureCheck)
+    assert(!basic.all)
+    assert(!basic.json)
+
+    let full = parse_cli_args(["torture-check", "--all", "--json"])?
+    assert(full.mode == .TortureCheck)
+    assert(full.all)
+    assert(full.json)
+}
