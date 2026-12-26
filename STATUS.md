@@ -1,7 +1,7 @@
 # bmerge Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 1 complete** — Parallel Speculative Bisect (`--jobs N`), Producer-Before-Consumer Ordering (`--bdiff-json` / `--depends`), and Safe Train Dry-Run Receipt (`bmerge plan --receipt`) verified and built (`./bmerge`); ready for **Slice 2**
+- **Status:** **Slice 2 complete** — Safe Atomic Batch Landing (`bmerge apply`), CAS Base/Branch Verification, Rollback Ref + Instant Atomic Rollback (`bmerge rollback`), and `BMERGE_OFF=1` Opt-Out verified and built (`./bmerge`)
 
 ## Milestones
 
@@ -10,7 +10,31 @@
 | Repo bootstrap & architecture | Done | Standalone Blood package + `DESIGN.md` / `PLAN.md` |
 | **Slice 0:** `bmerge check` & `bmerge bisect` (read-only `git merge-tree` batch fold + `O(log N)` poison & pairwise interaction isolator) | Done | `fold.blood`, `bisect.blood`, `main.blood`, `merge_tests.blood` (`blood check`, `blood lint`, `blood test`, release build all green) |
 | **Slice 1:** Parallel speculative bisect (`--jobs N` via `PoolTasks`) + `bdiff-live` producer-before-consumer ordering (`order.blood`) + atomic train receipt (`bmerge plan`) | Done | `order.blood`, `plan.blood`, thread-safe `Mutex` cache + concurrent bisect halves, `17/17` tests passing, `0` lint findings |
-| **Slice 2:** Safe merge-train conductor integration (`bmerge apply`) behind `BMERGE_OFF=1` | Next | Atomic fast-forward / merge-commit application consuming Slice 1 receipts |
+| **Slice 2:** Safe merge-train conductor integration (`bmerge apply` & `bmerge rollback`) behind `BMERGE_OFF=1` | Done | `apply.blood`, `apply_tests.blood`, receipt integrity & `branch_shas` check, kernel-atomic CAS `git update-ref`, rollback ref, `25/25` tests passing, `0` lint findings |
+
+## Slice 2 Verification Summary
+
+- `blood check`: **pass** (`ok: check`)
+- `blood lint`: **pass** (`0` lint findings)
+- `blood test`: **pass** (`25/25` tests passing across real temporary multi-branch git repositories — all 17 Slice 0/1 tests + 8 new Slice 2 integration & adversarial tests)
+  - Full `bmerge plan` -> `bmerge apply` lands 6 clean branches onto `main` atomically via a clean merge-commit sequence preserving every branch's full commit history, verifies `final_tree_sha`, writes `--rollback-ref`, leaves dirty tracked & untracked worktree files untouched, and passes `git fsck --full --strict`
+  - `LAND_PARTIAL` receipt (1 poison branch ejected, 5 clean) lands strictly the 5 clean branches and excludes the poison branch completely
+  - CAS protection (`REFUSED_BASE_MOVED`): advancing `main` after `bmerge plan` refuses cleanly with zero ref changes and emits a `refold_hint` (honoring custom `--refold-cmd`)
+  - Stale branch protection (`REFUSED_STALE_BRANCH`): pushing a late unverified commit to any land branch after `bmerge plan` refuses cleanly with exact `stale_branches` attribution and zero ref changes
+  - `bmerge rollback` atomically restores `main` to `old_base_sha` via CAS `git update-ref` (and refuses cleanly with `REFUSED_BASE_MOVED` if `--expected-current` does not match)
+  - `--dry-run` and `BMERGE_OFF=1` exit cleanly (`0`) with zero ref changes and valid `bmerge.apply_receipt.v1` JSON (`status`, `old_base_sha`, `new_base_sha`, `rollback_sha`, `landed_branches`, `elapsed_ms`)
+  - Invalid receipts (`HOLD_ALL` decision, wrong `schema_version`, empty `land_branches`, missing `branch_shas`) are rejected before touching any refs
+- `blood build --release -o ./bmerge`: **pass**
+
+### Slice 2 Live Release CLI Latencies (`./bmerge`, 6-branch repo)
+
+| Operation | Status | Exit Code | `elapsed_ms` | Ref / Integrity Check |
+|---|---|---:|---:|---|
+| `BMERGE_OFF=1 ./bmerge apply --json` | `REFUSED_OFF` | `0` | **9 ms** | 0 ref changes |
+| `./bmerge apply --json` (after `main` moved) | `REFUSED_BASE_MOVED` | `1` | **12 ms** | 0 ref changes |
+| `./bmerge apply --dry-run --json` | `DRY_RUN` | `0` | **66 ms** | 0 ref changes |
+| `./bmerge apply --rollback-ref ... --json` (6 branches) | `APPLIED` | `0` | **315 ms** | 6 merge commits landed, `git fsck --full --strict` clean |
+| `./bmerge rollback --to <old> --expected-current <new> --json` | `ROLLED_BACK` | `0` | **40 ms** | `main` atomically restored to `old_base_sha` |
 
 ## Slice 1 Verification Summary
 

@@ -9,6 +9,8 @@ pub enum CliMode {
     Check,
     Bisect,
     Plan,
+    Apply,
+    Rollback,
     Help,
     Version,
 }
@@ -24,11 +26,16 @@ pub struct CliArgs {
     pub bdiff_json: str,
     pub depends: Vec<str>,
     pub receipt: str,
+    pub rollback_ref: str,
+    pub refold_cmd: str,
+    pub to_ref: str,
+    pub expected_current: str,
+    pub dry_run: bool,
     pub json: bool,
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check  --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan   --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge --version\n  bmerge --help\n"
+    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check    --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect   --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan     --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply    --repo PATH --receipt PATH [--base REF] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge --version\n  bmerge --help\n"
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -79,6 +86,11 @@ priv fn empty_cli_args(mode: CliMode) -> CliArgs {
         bdiff_json: "",
         depends: [],
         receipt: "",
+        rollback_ref: "",
+        refold_cmd: "",
+        to_ref: "",
+        expected_current: "",
+        dry_run: false,
         json: false,
     }
 }
@@ -102,8 +114,12 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         .Bisect
     } else if first == "plan" {
         .Plan
+    } else if first == "apply" {
+        .Apply
+    } else if first == "rollback" {
+        .Rollback
     } else {
-        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check', 'bisect', or 'plan')" }
+        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check', 'bisect', 'plan', 'apply', or 'rollback')" }
     }
 
     let repo = ""
@@ -114,6 +130,11 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     let bdiff_json = ""
     let depends: Vec<str> = []
     let receipt = ""
+    let rollback_ref = ""
+    let refold_cmd = ""
+    let to_ref = ""
+    let expected_current = ""
+    let dry_run = false
     let json = false
 
     let i: u64 = 1u64
@@ -123,6 +144,9 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
             return empty_cli_args(.Help)
         } else if arg == "--json" {
             json = true
+            i = i + 1u64
+        } else if arg == "--dry-run" {
+            dry_run = true
             i = i + 1u64
         } else if arg == "--repo" {
             repo = take_flag_value(args, i, "--repo")?
@@ -181,6 +205,30 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         } else if arg.starts_with("--receipt=") {
             receipt = arg[10..arg.len()].clone()
             i = i + 1u64
+        } else if arg == "--rollback-ref" {
+            rollback_ref = take_flag_value(args, i, "--rollback-ref")?
+            i = i + 2u64
+        } else if arg.starts_with("--rollback-ref=") {
+            rollback_ref = arg[15..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--refold-cmd" {
+            refold_cmd = take_flag_value(args, i, "--refold-cmd")?
+            i = i + 2u64
+        } else if arg.starts_with("--refold-cmd=") {
+            refold_cmd = arg[13..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--to" {
+            to_ref = take_flag_value(args, i, "--to")?
+            i = i + 2u64
+        } else if arg.starts_with("--to=") {
+            to_ref = arg[5..arg.len()].clone()
+            i = i + 1u64
+        } else if arg == "--expected-current" {
+            expected_current = take_flag_value(args, i, "--expected-current")?
+            i = i + 2u64
+        } else if arg.starts_with("--expected-current=") {
+            expected_current = arg[19..arg.len()].clone()
+            i = i + 1u64
         } else {
             fail MergeError.InvalidInput { detail: "unknown argument '$arg'" }
         }
@@ -189,14 +237,33 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     if repo.trim().is_empty() {
         fail MergeError.InvalidInput { detail: "missing required --repo PATH" }
     }
-    if base.trim().is_empty() {
-        fail MergeError.InvalidInput { detail: "missing required --base REF" }
-    }
-    if branches.is_empty() {
-        fail MergeError.InvalidInput { detail: "missing required --branches b1,b2,..." }
-    }
-    if gate_cmd.trim().is_empty() {
-        fail MergeError.InvalidInput { detail: "missing required --gate-cmd \"...\"" }
+
+    match mode {
+        .Apply => {
+            if receipt.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --receipt PATH" }
+            }
+        },
+        .Rollback => {
+            if to_ref.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --to SHA" }
+            }
+            if expected_current.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --expected-current SHA" }
+            }
+        },
+        .Check | .Bisect | .Plan => {
+            if base.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --base REF" }
+            }
+            if branches.is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --branches b1,b2,..." }
+            }
+            if gate_cmd.trim().is_empty() {
+                fail MergeError.InvalidInput { detail: "missing required --gate-cmd \"...\"" }
+            }
+        },
+        .Help | .Version => {},
     }
 
     CliArgs {
@@ -209,6 +276,11 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         bdiff_json,
         depends,
         receipt,
+        rollback_ref,
+        refold_cmd,
+        to_ref,
+        expected_current,
+        dry_run,
         json,
     }
 }
@@ -220,6 +292,14 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("bmerge write error: ${kind.message()}")
         },
+    }
+}
+
+priv fn apply_exit_code(status: str) -> u8 {
+    if status == "APPLIED" || status == "ROLLED_BACK" || status == "DRY_RUN" || status == "REFUSED_OFF" {
+        0u8
+    } else {
+        1u8
     }
 }
 
@@ -295,6 +375,49 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
                 write_stdout(format_plan_human(receipt))
             }
             0u8
+        },
+        .Apply => {
+            let apply_opts = default_apply_options()
+            apply_opts.base_override = parsed.base
+            apply_opts.rollback_ref = parsed.rollback_ref
+            apply_opts.refold_cmd = parsed.refold_cmd
+            apply_opts.dry_run = parsed.dry_run
+            let receipt = try {
+                run_apply(parsed.repo, parsed.receipt, apply_opts)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
+                    return 2u8
+                },
+            }
+            if parsed.json {
+                write_stdout("${format_apply_json(receipt)}\n")
+            } else {
+                write_stdout(format_apply_human(receipt))
+            }
+            apply_exit_code(receipt.status)
+        },
+        .Rollback => {
+            let rb_opts = RollbackOptions {
+                base_ref: parsed.base,
+                to_ref: parsed.to_ref,
+                expected_current: parsed.expected_current,
+                dry_run: parsed.dry_run,
+            }
+            let receipt = try {
+                run_rollback(parsed.repo, rb_opts)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
+                    return 2u8
+                },
+            }
+            if parsed.json {
+                write_stdout("${format_apply_json(receipt)}\n")
+            } else {
+                write_stdout(format_apply_human(receipt))
+            }
+            apply_exit_code(receipt.status)
         },
     }
 }

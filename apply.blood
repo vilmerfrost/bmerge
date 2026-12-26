@@ -1,0 +1,1023 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct StaleBranchInfo {
+    pub branch: str,
+    pub expected_sha: str,
+    pub actual_sha: str,
+}
+
+@derive(Eq, Show)
+pub struct ApplyOptions {
+    pub base_override: str,
+    pub rollback_ref: str,
+    pub refold_cmd: str,
+    pub dry_run: bool,
+}
+
+pub fn default_apply_options() -> ApplyOptions {
+    ApplyOptions {
+        base_override: "",
+        rollback_ref: "",
+        refold_cmd: "",
+        dry_run: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct RollbackOptions {
+    pub base_ref: str,
+    pub to_ref: str,
+    pub expected_current: str,
+    pub dry_run: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ApplyReceipt {
+    pub schema_version: str,
+    pub bmerge_version: str,
+    pub mode: str,
+    pub status: str,
+    pub dry_run: bool,
+    pub conductor_opt_out_env: str,
+    pub base: str,
+    pub base_ref: str,
+    pub old_base_sha: str,
+    pub expected_base_sha: str,
+    pub new_base_sha: str,
+    pub rollback_sha: str,
+    pub rollback_ref: str,
+    pub final_tree_sha: str,
+    pub planned_branches: Vec<str>,
+    pub landed_branches: Vec<str>,
+    pub commits_created: Vec<str>,
+    pub stale_branches: Vec<StaleBranchInfo>,
+    pub receipt_path: str,
+    pub refold_hint: str,
+    pub rollback_cmd: str,
+    pub message: str,
+    pub elapsed_ms: u64,
+}
+
+/// Returns true when `BMERGE_OFF` is enabled (`1`, `true`, `yes`, `on`) in the environment.
+pub fn is_bmerge_off() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BMERGE_OFF") is .Some(raw) {
+        let v = raw.trim()
+        return v == "1"
+            || v == "true"
+            || v == "TRUE"
+            || v == "True"
+            || v == "yes"
+            || v == "YES"
+            || v == "on"
+            || v == "ON"
+    }
+    false
+}
+
+priv fn elapsed_ms_apply(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns {
+        return 0u64
+    }
+    (end_ns - start_ns) / 1_000_000u64
+}
+
+priv fn exit_code_apply(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn run_cmd_apply(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { MergeError } {
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, path, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed { detail: "$msg ($path)" }
+        },
+    }
+}
+
+priv fn git_cmd_apply(repo_path: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+priv fn run_git_apply_ok(repo_path: str, op: str, args: Vec<str>) -> str needs { std.sys.Process } fails { MergeError } {
+    let out = run_cmd_apply(git_cmd_apply(repo_path, args))?
+    if exit_code_apply(out.status) != 0i64 {
+        let detail = out.stderr.trim()
+        let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+        fail MergeError.GitFailed { op: op.clone(), detail: fallback }
+    }
+    out.stdout.trim()
+}
+
+priv fn resolve_commit_opt(repo_path: str, ref_name: str) -> Option<str> needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = ["rev-parse", "--verify", "${ref_name}^{commit}"]
+    let out = run_cmd_apply(git_cmd_apply(repo_path, args))?
+    if exit_code_apply(out.status) != 0i64 {
+        return .None
+    }
+    let sha = out.stdout.trim()
+    if sha.is_empty() {
+        return .None
+    }
+    .Some(move sha)
+}
+
+priv fn resolve_commit_strict(repo_path: str, ref_name: str) -> str needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = ["rev-parse", "--verify", "${ref_name}^{commit}"]
+    let out = run_cmd_apply(git_cmd_apply(repo_path, args))?
+    if exit_code_apply(out.status) != 0i64 {
+        let detail = out.stderr.trim()
+        let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+        fail MergeError.InvalidRef { ref_name: ref_name.clone(), detail: fallback }
+    }
+    out.stdout.trim()
+}
+
+priv fn validate_ref_format(repo_path: str, ref_name: str, label: str) needs { std.sys.Process } fails { MergeError } {
+    if !ref_name.starts_with("refs/") {
+        fail MergeError.InvalidRef {
+            ref_name: ref_name.clone(),
+            detail: "$label must be a full ref under 'refs/'",
+        }
+    }
+    let out = run_cmd_apply(git_cmd_apply(repo_path, ["check-ref-format", ref_name.clone()]))?
+    if exit_code_apply(out.status) != 0i64 {
+        fail MergeError.InvalidRef {
+            ref_name: ref_name.clone(),
+            detail: "invalid git ref format for $label",
+        }
+    }
+}
+
+priv fn resolve_full_branch_ref(repo_path: str, base_name: str) -> str needs { std.sys.Process } fails { MergeError } {
+    let trimmed = base_name.trim()
+    if trimmed.is_empty() {
+        fail MergeError.InvalidInput { detail: "base ref must not be empty" }
+    }
+    if trimmed.starts_with("refs/") {
+        validate_ref_format(repo_path, trimmed, "--base")?
+        return trimmed
+    }
+    if trimmed == "HEAD" {
+        let out = run_cmd_apply(git_cmd_apply(repo_path, ["symbolic-ref", "-q", "HEAD"]))?
+        if exit_code_apply(out.status) != 0i64 {
+            fail MergeError.InvalidRef {
+                ref_name: "HEAD",
+                detail: "HEAD is detached; specify an explicit branch ref via --base",
+            }
+        }
+        let full = out.stdout.trim()
+        validate_ref_format(repo_path, full, "--base")?
+        return full
+    }
+    let out = run_cmd_apply(git_cmd_apply(repo_path, ["rev-parse", "--symbolic-full-name", trimmed.clone()]))?
+    if exit_code_apply(out.status) != 0i64 {
+        let detail = out.stderr.trim()
+        let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+        fail MergeError.InvalidRef { ref_name: trimmed, detail: fallback }
+    }
+    let full = out.stdout.trim()
+    if !full.starts_with("refs/") {
+        fail MergeError.InvalidRef {
+            ref_name: trimmed,
+            detail: "base ref did not resolve to a branch ref under 'refs/'",
+        }
+    }
+    full
+}
+
+priv fn is_ancestor(repo_path: str, ancestor: str, descendant: str) -> bool needs { std.sys.Process } fails { MergeError } {
+    let out = run_cmd_apply(git_cmd_apply(repo_path, ["merge-base", "--is-ancestor", ancestor.clone(), descendant.clone()]))?
+    let code = exit_code_apply(out.status)
+    if code == 0i64 {
+        return true
+    }
+    if code == 1i64 {
+        return false
+    }
+    let detail = out.stderr.trim()
+    let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+    fail MergeError.GitFailed { op: "merge-base --is-ancestor", detail: fallback }
+}
+
+priv fn compute_merge_base_apply(repo_path: str, base_commit: str, branch_sha: str) -> str needs { std.sys.Process } fails { MergeError } {
+    let out = run_cmd_apply(git_cmd_apply(repo_path, ["merge-base", base_commit.clone(), branch_sha.clone()]))?
+    if exit_code_apply(out.status) != 0i64 {
+        return base_commit.clone()
+    }
+    let mb = out.stdout.trim()
+    if mb.is_empty() {
+        return base_commit.clone()
+    }
+    mb
+}
+
+priv fn split_nul_apply(raw: str) -> Vec<str> {
+    let bytes: [u8] = raw
+    let tokens: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..bytes.len {
+        if bytes[i] == 0u8 {
+            if i > start {
+                tokens.push(raw[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len {
+        let tail = raw[start..bytes.len].trim()
+        if !tail.is_empty() {
+            tokens.push(move tail)
+        }
+    }
+    tokens
+}
+
+priv struct MergeTreeSpec {
+    pub repo_path: str,
+    pub merge_base: str,
+    pub acc_tree: str,
+    pub branch_sha: str,
+    pub branch_name: str,
+}
+
+priv fn merge_tree_write(spec: MergeTreeSpec) -> str needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        "--merge-base=${spec.merge_base}",
+        spec.acc_tree.clone(),
+        spec.branch_sha.clone(),
+    ]
+    let out = run_cmd_apply(git_cmd_apply(spec.repo_path, args))?
+    let code = exit_code_apply(out.status)
+    if code == 0i64 {
+        let tokens = split_nul_apply(out.stdout)
+        if tokens.is_empty() {
+            fail MergeError.GitFailed {
+                op: "merge-tree (${spec.branch_name})",
+                detail: "empty tree oid returned while materializing commit chain",
+            }
+        }
+        return tokens[0].trim()
+    }
+    if code == 1i64 {
+        fail MergeError.GitFailed {
+            op: "merge-tree (${spec.branch_name})",
+            detail: "unexpected merge conflict while materializing verified receipt; zero refs changed",
+        }
+    }
+    let detail = out.stderr.trim()
+    let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+    fail MergeError.GitFailed { op: "merge-tree (${spec.branch_name})", detail: fallback }
+}
+
+priv fn has_git_committer_ident(repo_path: str) -> bool needs { std.sys.Process } fails { MergeError } {
+    let out = run_cmd_apply(git_cmd_apply(repo_path, ["var", "GIT_COMMITTER_IDENT"]))?
+    exit_code_apply(out.status) == 0i64
+}
+
+priv struct MergeCommitSpec {
+    pub repo_path: str,
+    pub tree_sha: str,
+    pub parent1: str,
+    pub parent2: str,
+    pub branch_name: str,
+    pub batch_size: u64,
+    pub base_sha: str,
+    pub need_fallback_ident: bool,
+}
+
+priv fn create_merge_commit(spec: MergeCommitSpec) -> str needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = ["-c", "commit.gpgsign=false"]
+    if spec.need_fallback_ident {
+        args.push("-c")
+        args.push("user.name=bmerge")
+        args.push("-c")
+        args.push("user.email=bmerge@localhost")
+    }
+    args.push("commit-tree")
+    args.push(spec.tree_sha.clone())
+    args.push("-p")
+    args.push(spec.parent1.clone())
+    args.push("-p")
+    args.push(spec.parent2.clone())
+    args.push("-m")
+    args.push("bmerge: land ${spec.branch_name}")
+    args.push("-m")
+    args.push("Landed atomically by bmerge apply (batch=${spec.batch_size}, base=${spec.base_sha})")
+
+    run_git_apply_ok(spec.repo_path, "commit-tree (${spec.branch_name})", args)?
+}
+
+priv struct CasRefUpdate {
+    pub repo_path: str,
+    pub ref_name: str,
+    pub new_sha: str,
+    pub expected_old_sha: str,
+    pub reflog_msg: str,
+}
+
+priv fn cas_update_ref(upd: CasRefUpdate) -> bool needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = [
+        "update-ref",
+        "-m",
+        upd.reflog_msg.clone(),
+        upd.ref_name.clone(),
+        upd.new_sha.clone(),
+        upd.expected_old_sha.clone(),
+    ]
+    let out = run_cmd_apply(git_cmd_apply(upd.repo_path, args))?
+    if exit_code_apply(out.status) == 0i64 {
+        return true
+    }
+    if resolve_commit_opt(upd.repo_path, upd.ref_name)? is .Some(actual_now) {
+        if actual_now != upd.expected_old_sha {
+            return false
+        }
+    }
+    let detail = out.stderr.trim()
+    let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
+    fail MergeError.GitFailed { op: "update-ref (${upd.ref_name})", detail: fallback }
+}
+
+priv fn build_refold_hint(
+    repo_path: str,
+    base_name: str,
+    receipt_path: str,
+    branches: Vec<str>,
+    override_cmd: str,
+) -> str {
+    let custom = override_cmd.trim()
+    if !custom.is_empty() {
+        return custom
+    }
+    let joined = std.text.join(branches, ",")
+    "bmerge plan --repo $repo_path --base $base_name --branches $joined --gate-cmd \"<GATE_CMD>\" --receipt $receipt_path"
+}
+
+priv fn read_and_validate_receipt(receipt_path: str) -> TrainReceipt needs { std.sys.Fs } fails { MergeError } {
+    let raw = try {
+        std.sys.Fs.read_text(receipt_path)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            let msg = kind.message()
+            fail MergeError.IoFailed { detail: "failed to read receipt '$path': $msg" }
+        },
+        std.Malformed { .. } => {
+            fail MergeError.InvalidInput { detail: "receipt '$receipt_path' is not valid UTF-8" }
+        },
+    }
+
+    let receipt = try {
+        std.json.decode<TrainReceipt>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail MergeError.InvalidInput {
+                detail: "failed to decode receipt '$receipt_path' as bmerge.train_receipt.v1 JSON",
+            }
+        },
+    }
+
+    if receipt.schema_version != "bmerge.train_receipt.v1" {
+        fail MergeError.InvalidInput {
+            detail: "unsupported receipt schema '${receipt.schema_version}' (expected 'bmerge.train_receipt.v1')",
+        }
+    }
+    if receipt.decision != "LAND_BATCH" && receipt.decision != "LAND_PARTIAL" {
+        fail MergeError.InvalidInput {
+            detail: "receipt decision '${receipt.decision}' is not landable (expected LAND_BATCH or LAND_PARTIAL)",
+        }
+    }
+    if receipt.land_branches.is_empty() {
+        fail MergeError.InvalidInput {
+            detail: "receipt land_branches is empty; nothing to apply",
+        }
+    }
+    if receipt.base_commit.trim().is_empty() {
+        fail MergeError.InvalidInput {
+            detail: "receipt base_commit is empty",
+        }
+    }
+
+    let sha_map = Map.new<str, str>()
+    for entry in receipt.branch_shas {
+        if !entry.branch.trim().is_empty() && !entry.commit_sha.trim().is_empty() {
+            sha_map.insert(entry.branch.clone(), entry.commit_sha.trim())
+        }
+    }
+    let seen = Set.new<str>()
+    for b in receipt.land_branches {
+        if b.trim().is_empty() {
+            fail MergeError.InvalidInput { detail: "receipt land_branches contains an empty branch name" }
+        }
+        if seen.contains(b) {
+            fail MergeError.InvalidInput { detail: "receipt land_branches contains duplicate branch '$b'" }
+        }
+        seen.insert(b.clone())
+        if !sha_map.contains(b) {
+            fail MergeError.InvalidInput {
+                detail: "receipt branch_shas is missing recorded SHA for land branch '$b'",
+            }
+        }
+    }
+
+    receipt
+}
+
+/// Safely applies a verified `bmerge.train_receipt.v1` batch onto `--base` using:
+/// 1. `BMERGE_OFF=1` opt-out guard,
+/// 2. Receipt integrity & exact `branch_shas` verification (`REFUSED_STALE_BRANCH`),
+/// 3. Compare-and-Swap base verification (`REFUSED_BASE_MOVED`),
+/// 4. Clean merge-commit chain preserving every landed branch's history & verifying `final_tree_sha`,
+/// 5. Optional `--rollback-ref` snapshot + kernel-atomic `git update-ref <ref> <new> <old>`.
+/// Never force-pushes and never modifies any worktree files.
+pub fn run_apply(
+    repo_path: str,
+    receipt_path: str,
+    opts: ApplyOptions,
+) -> ApplyReceipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let start_ns = std.sys.Clock.now()
+
+    if repo_path.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "repo path must not be empty" }
+    }
+    if receipt_path.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "receipt path must not be empty" }
+    }
+
+    // 1. Honor BMERGE_OFF=1 unconditionally before any ref or object work.
+    if is_bmerge_off() {
+        let base_label = if !opts.base_override.trim().is_empty() {
+            opts.base_override.trim()
+        } else {
+            "main"
+        }
+        let current_sha = resolve_commit_opt(repo_path, base_label)? ?? ""
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "apply",
+            status: "REFUSED_OFF",
+            dry_run: opts.dry_run,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_label,
+            base_ref: "",
+            old_base_sha: current_sha,
+            expected_base_sha: "",
+            new_base_sha: "",
+            rollback_sha: "",
+            rollback_ref: opts.rollback_ref.trim(),
+            final_tree_sha: "",
+            planned_branches: [],
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: receipt_path.clone(),
+            refold_hint: "",
+            rollback_cmd: "",
+            message: "BMERGE_OFF=1 is set; apply skipped cleanly with zero ref changes",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    // 2. Read & validate receipt integrity.
+    let receipt = read_and_validate_receipt(receipt_path)?
+    let base_name = if !opts.base_override.trim().is_empty() {
+        opts.base_override.trim()
+    } else if !receipt.base.trim().is_empty() {
+        receipt.base.trim()
+    } else {
+        "main"
+    }
+    let full_base_ref = resolve_full_branch_ref(repo_path, base_name)?
+    let rollback_ref_clean = opts.rollback_ref.trim()
+    if !rollback_ref_clean.is_empty() {
+        validate_ref_format(repo_path, rollback_ref_clean, "--rollback-ref")?
+        if rollback_ref_clean == full_base_ref {
+            fail MergeError.InvalidInput {
+                detail: "--rollback-ref must not equal target base ref '$full_base_ref'",
+            }
+        }
+    }
+
+    let refold_branches = if !receipt.reordered_branches.is_empty() {
+        receipt.reordered_branches.clone()
+    } else {
+        receipt.land_branches.clone()
+    }
+    let refold_hint = build_refold_hint(
+        repo_path,
+        base_name,
+        receipt_path,
+        refold_branches,
+        opts.refold_cmd,
+    )
+
+    // 3. Compare-and-Swap base check: refuse cleanly if base moved since `bmerge plan`.
+    let current_base_sha = resolve_commit_strict(repo_path, full_base_ref)?
+    let expected_base_sha = receipt.base_commit.trim()
+    if current_base_sha != expected_base_sha {
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "apply",
+            status: "REFUSED_BASE_MOVED",
+            dry_run: opts.dry_run,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name,
+            base_ref: full_base_ref,
+            old_base_sha: current_base_sha.clone(),
+            expected_base_sha: expected_base_sha.clone(),
+            new_base_sha: "",
+            rollback_sha: "",
+            rollback_ref: rollback_ref_clean,
+            final_tree_sha: receipt.final_tree_sha,
+            planned_branches: receipt.land_branches,
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: receipt_path.clone(),
+            refold_hint,
+            rollback_cmd: "",
+            message: "BASE_MOVED: '$base_name' is at $current_base_sha, expected $expected_base_sha; zero refs changed",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    // 4. Verify every branch in `land_branches` still points to its exact recorded SHA.
+    let expected_shas = Map.new<str, str>()
+    for entry in receipt.branch_shas {
+        expected_shas.insert(entry.branch.clone(), entry.commit_sha.trim())
+    }
+    let stale: Vec<StaleBranchInfo> = []
+    let verified_shas: Vec<str> = []
+    for b in receipt.land_branches {
+        let exp_sha = expected_shas.get_cloned(b) ?? ""
+        let actual_opt = resolve_commit_opt(repo_path, b)?
+        if actual_opt is .Some(actual_sha) {
+            if actual_sha != exp_sha {
+                stale.push(StaleBranchInfo {
+                    branch: b.clone(),
+                    expected_sha: exp_sha,
+                    actual_sha,
+                })
+            } else {
+                verified_shas.push(move actual_sha)
+            }
+        } else {
+            stale.push(StaleBranchInfo {
+                branch: b.clone(),
+                expected_sha: exp_sha,
+                actual_sha: "<missing>",
+            })
+        }
+    }
+    if !stale.is_empty() {
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "apply",
+            status: "REFUSED_STALE_BRANCH",
+            dry_run: opts.dry_run,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name,
+            base_ref: full_base_ref,
+            old_base_sha: current_base_sha,
+            expected_base_sha,
+            new_base_sha: "",
+            rollback_sha: "",
+            rollback_ref: rollback_ref_clean,
+            final_tree_sha: receipt.final_tree_sha,
+            planned_branches: receipt.land_branches,
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: stale,
+            receipt_path: receipt_path.clone(),
+            refold_hint,
+            rollback_cmd: "",
+            message: "STALE_BRANCH_SHA: one or more land branches moved since receipt was generated; zero refs changed",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    // 5. Dry-run exits cleanly with zero ref mutations after passing all safety checks.
+    if opts.dry_run {
+        let end_ns = std.sys.Clock.now()
+        let count = receipt.land_branches.len()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "apply",
+            status: "DRY_RUN",
+            dry_run: true,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name.clone(),
+            base_ref: full_base_ref,
+            old_base_sha: current_base_sha.clone(),
+            expected_base_sha,
+            new_base_sha: "",
+            rollback_sha: current_base_sha.clone(),
+            rollback_ref: rollback_ref_clean,
+            final_tree_sha: receipt.final_tree_sha,
+            planned_branches: receipt.land_branches,
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: receipt_path.clone(),
+            refold_hint: "",
+            rollback_cmd: "",
+            message: "dry-run verified: $count branch(es) ready to land atomically on '$base_name' ($current_base_sha); zero refs changed",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    // 6. Build clean merge-commit sequence preserving every landed branch's full commit history.
+    let base_tree = run_git_apply_ok(
+        repo_path,
+        "rev-parse base tree",
+        ["rev-parse", "--verify", "${expected_base_sha}^{tree}"],
+    )?
+    let need_fallback_ident = !has_git_committer_ident(repo_path)?
+    let cur_commit = expected_base_sha.clone()
+    let cur_tree = base_tree
+    let commits_created: Vec<str> = []
+    let batch_size = receipt.land_branches.len()
+
+    for i in 0u64..batch_size {
+        let b = receipt.land_branches[i]
+        let b_sha = verified_shas[i]
+        if is_ancestor(repo_path, b_sha, cur_commit)? {
+            continue
+        }
+        let mb = compute_merge_base_apply(repo_path, expected_base_sha, b_sha)?
+        let step_tree = merge_tree_write(MergeTreeSpec {
+            repo_path: repo_path.clone(),
+            merge_base: mb,
+            acc_tree: cur_tree.clone(),
+            branch_sha: b_sha.clone(),
+            branch_name: b.clone(),
+        })?
+        let commit_sha = create_merge_commit(MergeCommitSpec {
+            repo_path: repo_path.clone(),
+            tree_sha: step_tree.clone(),
+            parent1: cur_commit.clone(),
+            parent2: b_sha.clone(),
+            branch_name: b.clone(),
+            batch_size,
+            base_sha: expected_base_sha.clone(),
+            need_fallback_ident,
+        })?
+        cur_commit = commit_sha.clone()
+        cur_tree = step_tree
+        commits_created.push(move commit_sha)
+    }
+
+    // Verify rebuilt final tree matches the exact gate-verified tree from the plan receipt.
+    let expected_tree = receipt.final_tree_sha.trim()
+    if !expected_tree.is_empty() && cur_tree != expected_tree {
+        fail MergeError.GitFailed {
+            op: "verify final tree",
+            detail: "rebuilt tree '$cur_tree' does not match receipt final_tree_sha '$expected_tree'; zero refs changed",
+        }
+    }
+
+    // 7. Save rollback ref (when requested) and atomically CAS-update `--base`.
+    if !rollback_ref_clean.is_empty() {
+        let _ = run_git_apply_ok(
+            repo_path,
+            "update-ref rollback",
+            ["update-ref", "-m", "bmerge apply: save rollback ref", rollback_ref_clean.clone(), expected_base_sha.clone()],
+        )?
+    }
+
+    let reflog_msg = "bmerge apply: land $batch_size branch(es) onto $base_name"
+    let updated = cas_update_ref(CasRefUpdate {
+        repo_path: repo_path.clone(),
+        ref_name: full_base_ref.clone(),
+        new_sha: cur_commit.clone(),
+        expected_old_sha: expected_base_sha.clone(),
+        reflog_msg,
+    })?
+    if !updated {
+        let actual_now = resolve_commit_opt(repo_path, full_base_ref)? ?? ""
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "apply",
+            status: "REFUSED_BASE_MOVED",
+            dry_run: false,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name.clone(),
+            base_ref: full_base_ref,
+            old_base_sha: actual_now.clone(),
+            expected_base_sha: expected_base_sha.clone(),
+            new_base_sha: "",
+            rollback_sha: "",
+            rollback_ref: rollback_ref_clean,
+            final_tree_sha: cur_tree,
+            planned_branches: receipt.land_branches,
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: receipt_path.clone(),
+            refold_hint,
+            rollback_cmd: "",
+            message: "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS update; zero base ref changes",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    let rollback_cmd = "bmerge rollback --repo $repo_path --base $base_name --to $expected_base_sha --expected-current $cur_commit"
+    let end_ns = std.sys.Clock.now()
+    ApplyReceipt {
+        schema_version: "bmerge.apply_receipt.v1",
+        bmerge_version: version(),
+        mode: "apply",
+        status: "APPLIED",
+        dry_run: false,
+        conductor_opt_out_env: "BMERGE_OFF=1",
+        base: base_name.clone(),
+        base_ref: full_base_ref,
+        old_base_sha: expected_base_sha.clone(),
+        expected_base_sha: expected_base_sha.clone(),
+        new_base_sha: cur_commit.clone(),
+        rollback_sha: expected_base_sha.clone(),
+        rollback_ref: rollback_ref_clean,
+        final_tree_sha: cur_tree,
+        planned_branches: receipt.land_branches.clone(),
+        landed_branches: receipt.land_branches,
+        commits_created,
+        stale_branches: [],
+        receipt_path: receipt_path.clone(),
+        refold_hint: "",
+        rollback_cmd,
+        message: "applied $batch_size branch(es) atomically to '$base_name' ($expected_base_sha -> $cur_commit)",
+        elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+    }
+}
+
+/// Atomically rolls `--base` back to `--to` using kernel-atomic CAS `git update-ref` verified
+/// against `--expected-current`. Honors `BMERGE_OFF=1` and `--dry-run`.
+pub fn run_rollback(
+    repo_path: str,
+    opts: RollbackOptions,
+) -> ApplyReceipt needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let start_ns = std.sys.Clock.now()
+
+    if repo_path.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "repo path must not be empty" }
+    }
+    if opts.to_ref.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "missing required --to <sha|ref>" }
+    }
+    if opts.expected_current.trim().is_empty() {
+        fail MergeError.InvalidInput { detail: "missing required --expected-current <sha>" }
+    }
+
+    let base_name = if opts.base_ref.trim().is_empty() {
+        "main"
+    } else {
+        opts.base_ref.trim()
+    }
+
+    if is_bmerge_off() {
+        let current_sha = resolve_commit_opt(repo_path, base_name)? ?? ""
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "rollback",
+            status: "REFUSED_OFF",
+            dry_run: opts.dry_run,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name,
+            base_ref: "",
+            old_base_sha: current_sha,
+            expected_base_sha: opts.expected_current.trim(),
+            new_base_sha: "",
+            rollback_sha: "",
+            rollback_ref: "",
+            final_tree_sha: "",
+            planned_branches: [],
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: "",
+            refold_hint: "",
+            rollback_cmd: "",
+            message: "BMERGE_OFF=1 is set; rollback skipped cleanly with zero ref changes",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    let full_base_ref = resolve_full_branch_ref(repo_path, base_name)?
+    let target_sha = resolve_commit_strict(repo_path, opts.to_ref.trim())?
+    let expected_sha = resolve_commit_strict(repo_path, opts.expected_current.trim())?
+    let current_sha = resolve_commit_strict(repo_path, full_base_ref)?
+
+    if current_sha != expected_sha {
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "rollback",
+            status: "REFUSED_BASE_MOVED",
+            dry_run: opts.dry_run,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name.clone(),
+            base_ref: full_base_ref,
+            old_base_sha: current_sha.clone(),
+            expected_base_sha: expected_sha.clone(),
+            new_base_sha: "",
+            rollback_sha: target_sha,
+            rollback_ref: "",
+            final_tree_sha: "",
+            planned_branches: [],
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: "",
+            refold_hint: "",
+            rollback_cmd: "",
+            message: "BASE_MOVED: '$base_name' is at $current_sha, expected $expected_sha; rollback refused with zero ref changes",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    if opts.dry_run {
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "rollback",
+            status: "DRY_RUN",
+            dry_run: true,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name.clone(),
+            base_ref: full_base_ref,
+            old_base_sha: current_sha.clone(),
+            expected_base_sha: expected_sha,
+            new_base_sha: "",
+            rollback_sha: target_sha.clone(),
+            rollback_ref: "",
+            final_tree_sha: "",
+            planned_branches: [],
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: "",
+            refold_hint: "",
+            rollback_cmd: "",
+            message: "dry-run verified: '$base_name' ($current_sha) ready to roll back to $target_sha; zero refs changed",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    let reflog_msg = "bmerge rollback: restore $base_name to $target_sha"
+    let updated = cas_update_ref(CasRefUpdate {
+        repo_path: repo_path.clone(),
+        ref_name: full_base_ref.clone(),
+        new_sha: target_sha.clone(),
+        expected_old_sha: expected_sha.clone(),
+        reflog_msg,
+    })?
+    if !updated {
+        let actual_now = resolve_commit_opt(repo_path, full_base_ref)? ?? ""
+        let end_ns = std.sys.Clock.now()
+        return ApplyReceipt {
+            schema_version: "bmerge.apply_receipt.v1",
+            bmerge_version: version(),
+            mode: "rollback",
+            status: "REFUSED_BASE_MOVED",
+            dry_run: false,
+            conductor_opt_out_env: "BMERGE_OFF=1",
+            base: base_name.clone(),
+            base_ref: full_base_ref,
+            old_base_sha: actual_now.clone(),
+            expected_base_sha: expected_sha,
+            new_base_sha: "",
+            rollback_sha: target_sha,
+            rollback_ref: "",
+            final_tree_sha: "",
+            planned_branches: [],
+            landed_branches: [],
+            commits_created: [],
+            stale_branches: [],
+            receipt_path: "",
+            refold_hint: "",
+            rollback_cmd: "",
+            message: "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS rollback; zero refs changed",
+            elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+        }
+    }
+
+    let target_tree = run_git_apply_ok(
+        repo_path,
+        "rev-parse rollback target tree",
+        ["rev-parse", "--verify", "${target_sha}^{tree}"],
+    )?
+    let end_ns = std.sys.Clock.now()
+    ApplyReceipt {
+        schema_version: "bmerge.apply_receipt.v1",
+        bmerge_version: version(),
+        mode: "rollback",
+        status: "ROLLED_BACK",
+        dry_run: false,
+        conductor_opt_out_env: "BMERGE_OFF=1",
+        base: base_name.clone(),
+        base_ref: full_base_ref,
+        old_base_sha: current_sha.clone(),
+        expected_base_sha: expected_sha,
+        new_base_sha: target_sha.clone(),
+        rollback_sha: target_sha.clone(),
+        rollback_ref: "",
+        final_tree_sha: target_tree,
+        planned_branches: [],
+        landed_branches: [],
+        commits_created: [],
+        stale_branches: [],
+        receipt_path: "",
+        refold_hint: "",
+        rollback_cmd: "",
+        message: "rolled back '$base_name' atomically ($current_sha -> $target_sha)",
+        elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
+    }
+}
+
+pub fn format_apply_json(receipt: ApplyReceipt) -> str {
+    let compact = std.json.encode<ApplyReceipt>(receipt)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+pub fn format_apply_human(receipt: ApplyReceipt) -> str {
+    let out = ""
+    out.push("bmerge ${receipt.mode}: ${receipt.status}\n")
+    if !receipt.base.is_empty() {
+        if !receipt.base_ref.is_empty() {
+            out.push("  base: ${receipt.base} (${receipt.base_ref})\n")
+        } else {
+            out.push("  base: ${receipt.base}\n")
+        }
+    }
+    if !receipt.old_base_sha.is_empty() {
+        out.push("  old_base_sha: ${receipt.old_base_sha}\n")
+    }
+    if !receipt.new_base_sha.is_empty() {
+        out.push("  new_base_sha: ${receipt.new_base_sha}\n")
+    }
+    if !receipt.rollback_sha.is_empty() {
+        out.push("  rollback_sha: ${receipt.rollback_sha}\n")
+    }
+    if !receipt.rollback_ref.is_empty() {
+        out.push("  rollback_ref: ${receipt.rollback_ref}\n")
+    }
+    if !receipt.landed_branches.is_empty() {
+        let joined = std.text.join(receipt.landed_branches, ", ")
+        out.push("  LANDED (${receipt.landed_branches.len()}): $joined\n")
+    } else if !receipt.planned_branches.is_empty() {
+        let joined = std.text.join(receipt.planned_branches, ", ")
+        out.push("  PLANNED (${receipt.planned_branches.len()}): $joined\n")
+    }
+    for s in receipt.stale_branches {
+        out.push("  STALE_BRANCH_SHA(${s.branch}): expected ${s.expected_sha}, actual ${s.actual_sha}\n")
+    }
+    if !receipt.refold_hint.is_empty() {
+        out.push("  REFOLD_HINT: ${receipt.refold_hint}\n")
+    }
+    if !receipt.rollback_cmd.is_empty() {
+        out.push("  ROLLBACK_CMD: ${receipt.rollback_cmd}\n")
+        if !receipt.base_ref.is_empty() && !receipt.new_base_sha.is_empty() {
+            out.push("  GIT_ROLLBACK: git update-ref ${receipt.base_ref} ${receipt.rollback_sha} ${receipt.new_base_sha}\n")
+        }
+    }
+    out.push("  timing: ${receipt.elapsed_ms} ms\n")
+    if !receipt.message.is_empty() {
+        out.push("  detail: ${receipt.message}\n")
+    }
+    out
+}
