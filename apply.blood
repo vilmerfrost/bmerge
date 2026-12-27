@@ -730,6 +730,7 @@ pub fn run_apply_with_off(
     )?
     let batch_size = receipt.land_branches.len()
     let fold_tree = base_tree
+    let fold_commit = expected_base_sha.clone()
     let step_trees: Vec<str> = []
     let step_included: Vec<bool> = []
 
@@ -745,11 +746,25 @@ pub fn run_apply_with_off(
         let next_tree = merge_tree_write(MergeTreeSpec {
             repo_path: repo_path.clone(),
             merge_base: mb,
-            acc_tree: fold_tree.clone(),
+            acc_tree: fold_commit.clone(),
             branch_sha: b_sha.clone(),
             branch_name: b.clone(),
         })?
         fold_tree = next_tree.clone()
+        if i + 1u64 < batch_size {
+            fold_commit = run_git_apply_ok(
+                repo_path,
+                "commit-tree",
+                [
+                    "-c", "user.name=bmerge",
+                    "-c", "user.email=bmerge@localhost",
+                    "commit-tree",
+                    fold_tree.clone(),
+                    "-p", fold_commit.clone(),
+                    "-m", "bmerge speculative apply fold",
+                ],
+            )?
+        }
         step_trees.push(move next_tree)
         step_included.push(true)
     }

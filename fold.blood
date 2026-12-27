@@ -218,16 +218,31 @@ priv fn dedup_paths(tokens: Vec<str>, skip_first: bool) -> Vec<str> {
     out
 }
 
+priv fn make_fold_commit(repo_path: str, tree_sha: str, parent_sha: str) -> str needs { std.sys.Process } fails { MergeError } {
+    let args: Vec<str> = [
+        "-c", "user.name=bmerge",
+        "-c", "user.email=bmerge@localhost",
+        "commit-tree",
+        tree_sha.clone(),
+        "-p", parent_sha.clone(),
+        "-m", "bmerge speculative fold",
+    ]
+    run_git_ok(repo_path, "commit-tree", args)?
+}
+
 /// Iteratively folds an ordered list of candidate branches onto `ctx.base_tree` via read-only
 /// `git merge-tree --write-tree`. Any branch hitting a text conflict is recorded and cleanly
 /// ejected without advancing the accumulator tree, continuing to fold the remaining branches.
 pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs { std.sys.Process, std.sys.Clock } fails { MergeError } {
     let start_ns = std.sys.Clock.now()
     let acc_tree = ctx.base_tree.clone()
+    let acc_commit = ctx.base_commit.clone()
     let included: Vec<str> = []
     let conflicts: Vec<TextConflict> = []
+    let n_branches = branches.len()
 
-    for b in branches {
+    for idx in 0u64..n_branches {
+        let b = branches[idx]
         let mb = if ctx.merge_bases.get_view(b) is .Some(cached) {
             cached.to_owned()
         } else {
@@ -241,7 +256,7 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
             "--no-messages",
             "-z",
             "--merge-base=$mb",
-            acc_tree.clone(),
+            acc_commit.clone(),
             b.clone(),
         ]
         let out = run_cmd_capture(git_cmd(ctx.repo_path, args))?
@@ -256,8 +271,11 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
                 }
             }
             acc_tree = tokens[0].trim()
+            if idx + 1u64 < n_branches {
+                acc_commit = make_fold_commit(ctx.repo_path, acc_tree.clone(), acc_commit)?
+            }
             included.push(b.clone())
-        } else if code == 1i64 {
+        } else if code == 1i64 && !out.stdout.trim().is_empty() {
             let tokens = split_nul_tokens(out.stdout)
             let files = dedup_paths(tokens, true)
             conflicts.push(TextConflict {
