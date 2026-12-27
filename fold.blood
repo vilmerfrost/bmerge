@@ -272,7 +272,7 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
             }
             acc_tree = tokens[0].trim()
             if idx + 1u64 < n_branches {
-                acc_commit = make_fold_commit(ctx.repo_path, acc_tree.clone(), acc_commit)?
+                acc_commit = make_fold_commit(ctx.repo_path, acc_tree, acc_commit)?
             }
             included.push(b.clone())
         } else if code == 1i64 && !out.stdout.trim().is_empty() {
