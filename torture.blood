@@ -288,6 +288,7 @@ priv fn run_race_worker_inproc(
         rollback_ref: rollback_ref.clone(),
         refold_cmd: "",
         dry_run: false,
+        preserve_pr_heads: true,
     }
     let res = run_apply_with_off(repo, receipt_path, opts, false)?
     let code = if res.status == "APPLIED" { 0i64 } else { 1i64 }
@@ -570,6 +571,7 @@ pub fn run_torture_2_binary_rename_symlink_mode_batch() -> str needs { std.sys.E
         rollback_ref: "refs/bmerge/rollback/t2",
         refold_cmd: "",
         dry_run: false,
+        preserve_pr_heads: true,
     })?
     torture_assert(applied.status == "APPLIED", "expected APPLIED for torture 2")?
     torture_assert(applied.final_tree_sha == plan.final_tree_sha, "applied final_tree_sha mismatch")?
@@ -756,6 +758,7 @@ pub fn run_torture_3_16_branch_mixed_chaos() -> str needs { std.sys.Env, std.sys
         rollback_ref: "refs/bmerge/rollback/t3",
         refold_cmd: "",
         dry_run: false,
+        preserve_pr_heads: true,
     })?
     torture_assert(applied.status == "APPLIED", "expected APPLIED for 16-branch chaos")?
     torture_assert(applied.commits_created.len() == 11u64, "expected 11 merge commits landed")?
@@ -910,6 +913,7 @@ pub fn run_torture_5_tampered_receipt_and_rollback_cas() -> str needs { std.sys.
         rollback_ref: "refs/bmerge/rollback/must-not-exist",
         refold_cmd: "",
         dry_run: false,
+        preserve_pr_heads: true,
     }
     let r_wrong = try run_apply(repo, tampered_wrong_path, rb_tamper_opts)
     torture_assert(r_wrong.is_err(), "tampered final_tree_sha receipt must be rejected")?
@@ -921,6 +925,7 @@ pub fn run_torture_5_tampered_receipt_and_rollback_cas() -> str needs { std.sys.
         rollback_ref: "",
         refold_cmd: "",
         dry_run: true,
+        preserve_pr_heads: true,
     })
     torture_assert(r_wrong_dry.is_err(), "dry-run must also reject tampered final_tree_sha")?
 
@@ -1033,6 +1038,7 @@ pub fn run_torture_6_dirty_worktree_and_bmerge_off() -> str needs { std.sys.Env,
         rollback_ref: "refs/bmerge/rollback/t6",
         refold_cmd: "",
         dry_run: false,
+        preserve_pr_heads: true,
     })?
     torture_assert(applied.status == "APPLIED", "expected APPLIED in torture 6")?
     torture_assert(torture_git(repo, ["rev-parse", "main"])?.trim() == applied.new_base_sha, "main did not advance on apply")?
@@ -1060,6 +1066,95 @@ pub fn run_torture_6_dirty_worktree_and_bmerge_off() -> str needs { std.sys.Env,
     torture_fsck_clean(repo)?
 
     "plan, BMERGE_OFF=1, apply, and rollback preserved tracked edit + staged index blob + untracked file 100% untouched"
+}
+
+/// Torture 7: Verify PR-head 2nd-parent preservation for GitHub auto-close, configured Git identity
+/// preservation, strict local rollback ref hygiene (no `refs/agent-system/*`), and `btest` gate
+/// integration end-to-end.
+pub fn run_torture_7_pr_heads_identity_and_btest_gate() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-t7-pr-btest")?
+    let tmp_path = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    defer remove_dir_force(tmp_path)
+
+    let repo = std.path.join(tmp_path, "repo")
+    let cache_dir = std.path.join(tmp_path, "btest-cache")
+    torture_mkdir(std.path.join(repo, "tests"))?
+    torture_mkdir(cache_dir)?
+
+    let _ = torture_git(repo, ["init", "-b", "main"])?
+    let _ = torture_git(repo, ["config", "user.name", "Release Train Bot"])?
+    let _ = torture_git(repo, ["config", "user.email", "train@example.invalid"])?
+    let _ = torture_git(repo, ["config", "commit.gpgsign", "false"])?
+    torture_write_text(repo, "tests/test_base.py", "def test_base():\n    assert True\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "base"])?
+
+    let _ = torture_git(repo, ["checkout", "-b", "pr-alpha", "main"])?
+    torture_write_text(repo, "tests/test_alpha.py", "def test_alpha():\n    assert 2 + 2 == 4\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "pr alpha"])?
+
+    let _ = torture_git(repo, ["checkout", "-b", "pr-poison", "main"])?
+    torture_write_text(repo, "tests/test_poison.py", "def test_poison():\n    assert 2 + 2 == 99\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "pr poison"])?
+
+    let _ = torture_git(repo, ["checkout", "-b", "pr-beta", "main"])?
+    torture_write_text(repo, "tests/test_beta.py", "def test_beta():\n    assert 3 * 3 == 9\n")?
+    let _ = torture_git(repo, ["add", "."])?
+    let _ = torture_git(repo, ["commit", "-m", "pr beta"])?
+    let _ = torture_git(repo, ["checkout", "main"])?
+
+    let old_main = torture_git(repo, ["rev-parse", "main"])?.trim()
+    let alpha_sha = torture_git(repo, ["rev-parse", "pr-alpha"])?.trim()
+    let beta_sha = torture_git(repo, ["rev-parse", "pr-beta"])?.trim()
+
+    let (gate_cmd, gate_label) = match std.sys.which("btest", .BinaryOnly) {
+        .Some(btest_bin) => ("$btest_bin pytest tests/ --engine bpy --no-cache --cache-dir $cache_dir", "btest"),
+        .None => (r#"python3 -c 'import glob, subprocess, sys; [sys.exit(1) for p in glob.glob("tests/test_*.py") if "99" in open(p).read()]'"#, "python3-fallback"),
+    }
+
+    let receipt_path = std.path.join(tmp_path, "plan-t7.json")
+    let plan = run_plan(repo, "main", ["pr-alpha", "pr-poison", "pr-beta"], gate_cmd, default_run_options(), receipt_path)?
+    torture_assert(plan.decision == "LAND_PARTIAL", "expected LAND_PARTIAL in torture 7")?
+    torture_assert(plan.land_branches == ["pr-alpha", "pr-beta"], "expected pr-alpha and pr-beta clean")?
+    torture_assert(plan.poison_branches.len() == 1u64 && plan.poison_branches[0].branch == "pr-poison", "expected pr-poison isolated")?
+
+    // Reject non-local / refs/agent-system/* rollback refs
+    let bad_rb = try run_apply(repo, receipt_path, ApplyOptions {
+        base_override: "main",
+        rollback_ref: "refs/agent-system/illegal",
+        refold_cmd: "",
+        dry_run: false,
+        preserve_pr_heads: true,
+    })
+    torture_assert(bad_rb.is_err(), "expected refs/agent-system/* rollback ref to be rejected")?
+
+    let applied = run_apply(repo, receipt_path, ApplyOptions {
+        base_override: "main",
+        rollback_ref: "refs/bmerge/rollback/t7",
+        refold_cmd: "",
+        dry_run: false,
+        preserve_pr_heads: true,
+    })?
+    torture_assert(applied.status == "APPLIED", "expected APPLIED in torture 7")?
+    torture_assert(applied.commits_created.len() == 2u64, "expected 2 PR merge commits")?
+
+    let c0 = applied.commits_created[0].clone()
+    let c1 = applied.commits_created[1].clone()
+    torture_assert(torture_git(repo, ["rev-parse", "${c0}^1"])?.trim() == old_main, "c0 parent1 mismatch")?
+    torture_assert(torture_git(repo, ["rev-parse", "${c0}^2"])?.trim() == alpha_sha, "c0 parent2 != exact pr-alpha SHA")?
+    torture_assert(torture_git(repo, ["rev-parse", "${c1}^1"])?.trim() == c0, "c1 parent1 mismatch")?
+    torture_assert(torture_git(repo, ["rev-parse", "${c1}^2"])?.trim() == beta_sha, "c1 parent2 != exact pr-beta SHA")?
+
+    let id0 = torture_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", c0.clone()])?.trim()
+    let id1 = torture_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", c1.clone()])?.trim()
+    torture_assert(id0 == "Release Train Bot|train@example.invalid|Release Train Bot|train@example.invalid", "c0 git identity not preserved")?
+    torture_assert(id1 == "Release Train Bot|train@example.invalid|Release Train Bot|train@example.invalid", "c1 git identity not preserved")?
+    torture_fsck_clean(repo)?
+
+    "2/2 PR head SHAs preserved as exact merge ^2 parents (${alpha_sha[0..8]}, ${beta_sha[0..8]}), git identity intact, rollback local-only, gate=$gate_label"
 }
 
 priv fn record_case(
@@ -1123,6 +1218,11 @@ pub fn run_torture_suite(
     let r6 = try run_torture_6_dirty_worktree_and_bmerge_off()
     let t6_end = std.sys.Clock.now()
     cases.push(record_case("torture_6_dirty_worktree_and_bmerge_off", t6_start, t6_end, move r6))
+
+    let t7_start = std.sys.Clock.now()
+    let r7 = try run_torture_7_pr_heads_identity_and_btest_gate()
+    let t7_end = std.sys.Clock.now()
+    cases.push(record_case("torture_7_pr_heads_identity_and_btest_gate", t7_start, t7_end, move r7))
 
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64

@@ -32,12 +32,13 @@ pub struct CliArgs {
     pub to_ref: str,
     pub expected_current: str,
     pub dry_run: bool,
+    pub preserve_pr_heads: bool,
     pub all: bool,
     pub json: bool,
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n"
+    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n"
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -93,6 +94,7 @@ priv fn empty_cli_args(mode: CliMode) -> CliArgs {
         to_ref: "",
         expected_current: "",
         dry_run: false,
+        preserve_pr_heads: true,
         all: false,
         json: false,
     }
@@ -140,6 +142,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     let to_ref = ""
     let expected_current = ""
     let dry_run = false
+    let preserve_pr_heads = true
     let all = false
     let json = false
 
@@ -156,6 +159,9 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
             i = i + 1u64
         } else if arg == "--dry-run" {
             dry_run = true
+            i = i + 1u64
+        } else if arg == "--preserve-pr-heads" || arg == "--merge-commit" {
+            preserve_pr_heads = true
             i = i + 1u64
         } else if arg == "--repo" {
             repo = take_flag_value(args, i, "--repo")?
@@ -295,6 +301,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         to_ref,
         expected_current,
         dry_run,
+        preserve_pr_heads,
         all,
         json,
     }
@@ -397,6 +404,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             apply_opts.rollback_ref = parsed.rollback_ref
             apply_opts.refold_cmd = parsed.refold_cmd
             apply_opts.dry_run = parsed.dry_run
+            apply_opts.preserve_pr_heads = parsed.preserve_pr_heads
             let receipt = try {
                 run_apply(parsed.repo, parsed.receipt, apply_opts)?
             } catch {

@@ -13,6 +13,7 @@ pub struct ApplyOptions {
     pub rollback_ref: str,
     pub refold_cmd: str,
     pub dry_run: bool,
+    pub preserve_pr_heads: bool,
 }
 
 pub fn default_apply_options() -> ApplyOptions {
@@ -21,6 +22,7 @@ pub fn default_apply_options() -> ApplyOptions {
         rollback_ref: "",
         refold_cmd: "",
         dry_run: false,
+        preserve_pr_heads: true,
     }
 }
 
@@ -288,6 +290,61 @@ priv fn merge_tree_write(spec: MergeTreeSpec) -> str needs { std.sys.Process } f
     fail MergeError.GitFailed { op: "merge-tree (${spec.branch_name})", detail: fallback }
 }
 
+priv fn validate_rollback_ref_hygiene(
+    repo_path: str,
+    rollback_ref: str,
+    full_base_ref: str,
+) needs { std.sys.Process } fails { MergeError } {
+    validate_ref_format(repo_path, rollback_ref, "--rollback-ref")?
+    if rollback_ref == full_base_ref {
+        fail MergeError.InvalidInput {
+            detail: "--rollback-ref must not equal target base ref '$full_base_ref'",
+        }
+    }
+    if rollback_ref.starts_with("refs/agent-system/") {
+        fail MergeError.InvalidInput {
+            detail: "--rollback-ref must never write under 'refs/agent-system/'; use strictly local 'refs/bmerge/rollback/<id>'",
+        }
+    }
+    if rollback_ref.starts_with("refs/remotes/") {
+        fail MergeError.InvalidInput {
+            detail: "--rollback-ref must be strictly local (never under 'refs/remotes/')",
+        }
+    }
+}
+
+priv fn git_config_get_opt(repo_path: str, key: str) -> str needs { std.sys.Process } fails { MergeError } {
+    let out = run_cmd_apply(git_cmd_apply(repo_path, ["config", "--get", key.clone()]))?
+    if exit_code_apply(out.status) != 0i64 {
+        return ""
+    }
+    out.stdout.trim()
+}
+
+priv struct GitCommitIdentity {
+    pub user_name: str,
+    pub user_email: str,
+    pub need_fallback_ident: bool,
+}
+
+priv fn resolve_git_commit_identity(repo_path: str) -> GitCommitIdentity needs { std.sys.Process } fails { MergeError } {
+    let cfg_name = git_config_get_opt(repo_path, "user.name")?
+    let cfg_email = git_config_get_opt(repo_path, "user.email")?
+    if !cfg_name.is_empty() && !cfg_email.is_empty() {
+        return GitCommitIdentity {
+            user_name: cfg_name,
+            user_email: cfg_email,
+            need_fallback_ident: false,
+        }
+    }
+    let has_ident = has_git_committer_ident(repo_path)?
+    GitCommitIdentity {
+        user_name: cfg_name,
+        user_email: cfg_email,
+        need_fallback_ident: !has_ident,
+    }
+}
+
 priv fn has_git_committer_ident(repo_path: str) -> bool needs { std.sys.Process } fails { MergeError } {
     let out = run_cmd_apply(git_cmd_apply(repo_path, ["var", "GIT_COMMITTER_IDENT"]))?
     exit_code_apply(out.status) == 0i64
@@ -301,12 +358,17 @@ priv struct MergeCommitSpec {
     pub branch_name: str,
     pub batch_size: u64,
     pub base_sha: str,
-    pub need_fallback_ident: bool,
+    pub ident: GitCommitIdentity,
 }
 
 priv fn create_merge_commit(spec: MergeCommitSpec) -> str needs { std.sys.Process } fails { MergeError } {
     let args: Vec<str> = ["-c", "commit.gpgsign=false"]
-    if spec.need_fallback_ident {
+    if !spec.ident.user_name.is_empty() && !spec.ident.user_email.is_empty() {
+        args.push("-c")
+        args.push("user.name=${spec.ident.user_name}")
+        args.push("-c")
+        args.push("user.email=${spec.ident.user_email}")
+    } else if spec.ident.need_fallback_ident {
         args.push("-c")
         args.push("user.name=bmerge")
         args.push("-c")
@@ -611,12 +673,7 @@ pub fn run_apply_with_off(
     let full_base_ref = resolve_full_branch_ref(repo_path, base_name)?
     let rollback_ref_clean = opts.rollback_ref.trim()
     if !rollback_ref_clean.is_empty() {
-        validate_ref_format(repo_path, rollback_ref_clean, "--rollback-ref")?
-        if rollback_ref_clean == full_base_ref {
-            fail MergeError.InvalidInput {
-                detail: "--rollback-ref must not equal target base ref '$full_base_ref'",
-            }
-        }
+        validate_rollback_ref_hygiene(repo_path, rollback_ref_clean, full_base_ref)?
     }
 
     let refold_branches = if !receipt.reordered_branches.is_empty() {
@@ -806,8 +863,10 @@ pub fn run_apply_with_off(
         }
     }
 
-    // 7. Build clean merge-commit sequence preserving every landed branch's full commit history.
-    let need_fallback_ident = !has_git_committer_ident(repo_path)?
+    // 7. Build clean 2-parent merge-commit sequence preserving every landed PR head SHA verbatim
+    // (second parent = exact verified branch SHA so pushing main auto-closes GitHub PRs cleanly)
+    // and explicitly preserving configured `git config user.name` & `user.email`.
+    let commit_ident = resolve_git_commit_identity(repo_path)?
     let cur_commit = expected_base_sha.clone()
     let commits_created: Vec<str> = []
 
@@ -828,8 +887,21 @@ pub fn run_apply_with_off(
             branch_name: b.clone(),
             batch_size,
             base_sha: expected_base_sha.clone(),
-            need_fallback_ident,
+            ident: GitCommitIdentity {
+                user_name: commit_ident.user_name.clone(),
+                user_email: commit_ident.user_email.clone(),
+                need_fallback_ident: commit_ident.need_fallback_ident,
+            },
         })?
+        if opts.preserve_pr_heads {
+            let p2 = resolve_commit_strict(repo_path, "${commit_sha}^2")?
+            if p2 != b_sha {
+                fail MergeError.GitFailed {
+                    op: "verify merge parent2 (${b})",
+                    detail: "merge commit $commit_sha second parent '$p2' did not match exact PR head '$b_sha'",
+                }
+            }
+        }
         cur_commit = commit_sha.clone()
         commits_created.push(move commit_sha)
     }

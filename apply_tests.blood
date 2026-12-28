@@ -111,6 +111,7 @@ test "apply_lands_six_clean_branches_atomically_with_rollback_ref_and_clean_fsck
             rollback_ref: "refs/bmerge/rollback/batch-1",
             refold_cmd: "",
             dry_run: false,
+            preserve_pr_heads: true,
         }
         let applied = run_apply(repo, receipt_path, apply_opts)?
 
@@ -229,6 +230,7 @@ test "apply_cas_protection_refuses_base_moved_with_zero_ref_changes" {
             rollback_ref: "refs/bmerge/rollback/should-not-exist",
             refold_cmd: "bmerge plan --repo /custom --base main",
             dry_run: false,
+            preserve_pr_heads: true,
         }
         let res = run_apply(repo, receipt_path, opts)?
 
@@ -310,6 +312,7 @@ test "rollback_atomically_restores_main_and_enforces_cas" {
             rollback_ref: "refs/bmerge/rollback/rb-test",
             refold_cmd: "",
             dry_run: false,
+            preserve_pr_heads: true,
         })?
         assert(applied.status == "APPLIED")
         let landed_main = applied.new_base_sha
@@ -378,6 +381,7 @@ test "apply_dry_run_and_bmerge_off_make_zero_ref_changes_and_match_json_schema" 
             rollback_ref: "refs/bmerge/rollback/dry",
             refold_cmd: "",
             dry_run: true,
+            preserve_pr_heads: true,
         })?
         assert(dry.schema_version == "bmerge.apply_receipt.v1")
         assert(dry.status == "DRY_RUN")
@@ -464,6 +468,8 @@ test "cli_arg_parsing_supports_apply_and_rollback" {
         "--repo", "/tmp/r",
         "--receipt=/tmp/plan.json",
         "--base", "main",
+        "--preserve-pr-heads",
+        "--merge-commit",
         "--rollback-ref", "refs/bmerge/rollback/42",
         "--refold-cmd", "bmerge plan ...",
         "--dry-run",
@@ -473,6 +479,7 @@ test "cli_arg_parsing_supports_apply_and_rollback" {
     assert(apply_args.repo == "/tmp/r")
     assert(apply_args.receipt == "/tmp/plan.json")
     assert(apply_args.base == "main")
+    assert(apply_args.preserve_pr_heads)
     assert(apply_args.rollback_ref == "refs/bmerge/rollback/42")
     assert(apply_args.refold_cmd == "bmerge plan ...")
     assert(apply_args.dry_run)
@@ -498,4 +505,125 @@ test "cli_arg_parsing_supports_apply_and_rollback" {
     assert(missing_receipt.is_err())
     let missing_expected = try parse_cli_args(["rollback", "--repo", "/tmp/r", "--to", "abc"])
     assert(missing_expected.is_err())
+}
+
+test "apply_preserves_pr_head_second_parents_git_identity_and_local_rollback_hygiene" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-pr-heads")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        apply_init_repo(repo)?
+
+        // Configure explicit Git user identity and prove commit-tree uses it verbatim
+        let _ = apply_test_git(repo, ["config", "user.name", "Alice Maintainer"])?
+        let _ = apply_test_git(repo, ["config", "user.email", "alice@example.invalid"])?
+
+        apply_add_branch(repo, "main", "pr-101", "mod_101.txt", "OK pr 101\n")?
+        apply_add_branch(repo, "main", "pr-102", "mod_102.txt", "OK pr 102\n")?
+        let old_main = apply_test_git(repo, ["rev-parse", "main"])?.trim()
+        let pr101_sha = apply_test_git(repo, ["rev-parse", "pr-101"])?.trim()
+        let pr102_sha = apply_test_git(repo, ["rev-parse", "pr-102"])?.trim()
+
+        let receipt_path = std.path.join(root, "pr-plan.json")
+        let plan_receipt = run_plan(repo, "main", ["pr-101", "pr-102"], apply_gate_cmd(), default_run_options(), receipt_path)?
+        assert(plan_receipt.decision == "LAND_BATCH")
+
+        // Rollback hygiene: reject refs/agent-system/* and refs/remotes/* with zero ref changes
+        let refs_before = apply_test_git(repo, ["for-each-ref"])?
+        let bad_agent_ref = try run_apply(repo, receipt_path, ApplyOptions {
+            base_override: "main",
+            rollback_ref: "refs/agent-system/forbidden",
+            refold_cmd: "",
+            dry_run: false,
+            preserve_pr_heads: true,
+        })
+        assert(bad_agent_ref.is_err())
+        let bad_remote_ref = try run_apply(repo, receipt_path, ApplyOptions {
+            base_override: "main",
+            rollback_ref: "refs/remotes/origin/main",
+            refold_cmd: "",
+            dry_run: false,
+            preserve_pr_heads: true,
+        })
+        assert(bad_remote_ref.is_err())
+        assert(apply_test_git(repo, ["for-each-ref"])? == refs_before)
+
+        // Apply with strictly local refs/bmerge/rollback/<id> + --preserve-pr-heads
+        let applied = run_apply(repo, receipt_path, ApplyOptions {
+            base_override: "main",
+            rollback_ref: "refs/bmerge/rollback/pr-batch-1",
+            refold_cmd: "",
+            dry_run: false,
+            preserve_pr_heads: true,
+        })?
+        assert(applied.status == "APPLIED")
+        assert(applied.commits_created.len() == 2u64)
+
+        // Exact PR-head parent SHA preservation (auto-closes GitHub PRs on push!)
+        let c0 = applied.commits_created[0].clone()
+        let c1 = applied.commits_created[1].clone()
+        assert(apply_test_git(repo, ["rev-parse", "${c0}^1"])?.trim() == old_main)
+        assert(apply_test_git(repo, ["rev-parse", "${c0}^2"])?.trim() == pr101_sha)
+        assert(apply_test_git(repo, ["rev-parse", "${c1}^1"])?.trim() == c0)
+        assert(apply_test_git(repo, ["rev-parse", "${c1}^2"])?.trim() == pr102_sha)
+
+        // Configured Git identity preserved verbatim (never bmerge@localhost!)
+        let ident0 = apply_test_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", c0.clone()])?.trim()
+        let ident1 = apply_test_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", c1.clone()])?.trim()
+        assert(ident0 == "Alice Maintainer|alice@example.invalid|Alice Maintainer|alice@example.invalid")
+        assert(ident1 == "Alice Maintainer|alice@example.invalid|Alice Maintainer|alice@example.invalid")
+
+        // Rollback ref is strictly local under refs/bmerge/rollback/
+        let all_refs = apply_test_git(repo, ["for-each-ref", "--format=%(refname)"])?
+        assert(all_refs.contains("refs/bmerge/rollback/pr-batch-1"))
+        assert(!all_refs.contains("refs/agent-system/"))
+        let _ = apply_test_git(repo, ["fsck", "--full", "--strict"])?
+    }
+}
+
+test "plan_and_apply_with_btest_gate_end_to_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-btest-gate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = std.path.join(root, "pyrepo")
+        let cache_dir = std.path.join(root, "btest-cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        let _ = apply_test_git(repo, ["init", "-b", "main"])?
+        let _ = apply_test_git(repo, ["config", "user.email", "dev@example.invalid"])?
+        let _ = apply_test_git(repo, ["config", "user.name", "Dev Runner"])?
+        let _ = apply_test_git(repo, ["config", "commit.gpgsign", "false"])?
+        apply_write_file(repo, "tests/test_base.py", "def test_base():\n    assert 1 + 1 == 2\n")?
+        let _ = apply_test_git(repo, ["add", "."])?
+        let _ = apply_test_git(repo, ["commit", "-m", "base py tests"])?
+
+        apply_add_branch(repo, "main", "pr-ok-1", "tests/test_ok1.py", "def test_ok1():\n    assert 2 * 3 == 6\n")?
+        apply_add_branch(repo, "main", "pr-bad", "tests/test_bad.py", "def test_bad():\n    assert 2 + 2 == 5\n")?
+        apply_add_branch(repo, "main", "pr-ok-2", "tests/test_ok2.py", "def test_ok2():\n    assert 9 - 4 == 5\n")?
+
+        let ok1_sha = apply_test_git(repo, ["rev-parse", "pr-ok-1"])?.trim()
+        let ok2_sha = apply_test_git(repo, ["rev-parse", "pr-ok-2"])?.trim()
+
+        let gate_cmd = match std.sys.which("btest", .BinaryOnly) {
+            .Some(btest_bin) => "$btest_bin pytest tests/ --engine bpy --no-cache --cache-dir $cache_dir",
+            .None => r#"python3 -c 'import glob, sys; [sys.exit(1) for p in glob.glob("tests/test_*.py") if "== 5" in open(p).read() and "2 + 2" in open(p).read()]'"#,
+        }
+        let receipt_path = std.path.join(root, "btest-plan.json")
+        let plan_receipt = run_plan(repo, "main", ["pr-ok-1", "pr-bad", "pr-ok-2"], gate_cmd, default_run_options(), receipt_path)?
+
+        assert(plan_receipt.decision == "LAND_PARTIAL")
+        assert(plan_receipt.land_branches == ["pr-ok-1", "pr-ok-2"])
+        assert(plan_receipt.poison_branches.len() == 1u64)
+        assert(plan_receipt.poison_branches[0].branch == "pr-bad")
+
+        let applied = run_apply(repo, receipt_path, default_apply_options())?
+        assert(applied.status == "APPLIED")
+        assert(applied.commits_created.len() == 2u64)
+        assert(apply_test_git(repo, ["rev-parse", "${applied.commits_created[0]}^2"])?.trim() == ok1_sha)
+        assert(apply_test_git(repo, ["rev-parse", "${applied.commits_created[1]}^2"])?.trim() == ok2_sha)
+    }
 }

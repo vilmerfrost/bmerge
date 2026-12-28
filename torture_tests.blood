@@ -42,6 +42,13 @@ test "torture_6_dirty_worktree_and_bmerge_off" {
     }
 }
 
+test "torture_7_pr_heads_identity_and_btest_gate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_7_pr_heads_identity_and_btest_gate()?
+        assert(detail.contains("2/2 PR head SHAs preserved"))
+    }
+}
+
 test "cli_arg_parsing_supports_torture_check_flags" {
     let basic = parse_cli_args(["torture-check"])?
     assert(basic.mode == .TortureCheck)
