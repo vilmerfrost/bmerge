@@ -15,7 +15,7 @@ receipt=$(mktemp)
 ./bmerge apply --repo . --receipt "$receipt" --sync-worktree
 ```
 
-Keep the receipt outside the checkout. If the target branch is checked out, `apply` and `rollback` exit 1 with `REFUSED_WORKTREE` unless the index and worktree are clean and you pass `--sync-worktree`. This includes untracked files. After the atomic ref update, Git updates the checkout with `read-tree -m -u` and verifies clean status. If concurrent changes prevent synchronization, `SYNC_FAILED` reports the advanced ref and exits 1. Inspect `git status` before proceeding. Bare repos, detached HEAD and other checked-out branches need no sync. Dry runs leave refs and files alone.
+Keep the receipt outside the checkout. If the target branch is checked out, `apply` and `rollback` exit 1 with `REFUSED_WORKTREE` unless the index and worktree are clean and you pass `--sync-worktree`. This includes untracked files. After the atomic ref update, Git updates the checkout with `read-tree -m -u` and verifies clean status. If concurrent changes prevent synchronization, `SYNC_FAILED` reports the advanced ref and exits 1. Inspect `git status` before proceeding. Both commands check all Git worktrees. If another checkout holds the target branch, they refuse even with `--sync-worktree`. Run from the checkout that holds the branch. A branch checked out nowhere needs no sync. Dry runs leave refs and files alone.
 
 `--rollback-ref` saves the old base commit. It must be under `refs/bmerge/rollback/`, so `apply` can never write over your branches, tags, remote refs or another tool's refs.
 
@@ -33,7 +33,7 @@ bmerge plan --repo . --base main --branches one,two,three --gate-cmd 'blood test
 bmerge verify-remote --repo . --expected-sha "$(git rev-parse main)" --json
 ```
 
-With `split`, Git checks every branch pair. The planner finds the largest conflict-free set, breaking ties in candidate order after dependency ordering. It repeats on the remainder. The v1 receipt lists `cohorts` by name and branch, and `deferred_branches` with the conflicting members of `cohort_a` and reason `TEXT_CONFLICT`. Only the first cohort goes through the normal fold and gate. Apply uses the resulting `land_branches`. Replan deferred branches against the new base. The exact search can be expensive on large trains.
+With `split`, Git checks every branch pair. The planner finds the largest conflict-free set, breaking ties in candidate order after dependency ordering. It then defers any consumer whose `--depends` producer was deferred, including transitive consumers. If all selected branches depend on deferred branches, the first eligible producer goes first. A conflict cycle with no eligible producer stops the plan. The planner repeats on the remainder. The v1 receipt lists `cohorts` by name and branch, and `deferred_branches` with the conflicting members of `cohort_a` and reason `TEXT_CONFLICT` or `depends on deferred branch <producer>`. Only the first cohort goes through the normal fold and gate. Apply uses the resulting `land_branches`. Replan deferred branches against the new base. The exact search can be expensive on large trains.
 
 Pass a JSON object such as `{"one":{"pr":962,"title":"Fix parser","trailers":["Closes #962","Gate-Proof: sha256:abc"]}}`. Plan stores metadata in `branch_meta`. An explicit `apply --branch-meta PATH` replaces that list. Each single-line trailer goes on its branch's merge commit.
 

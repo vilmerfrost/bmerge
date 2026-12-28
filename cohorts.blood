@@ -41,8 +41,41 @@ priv fn cohort_name(index: u64) -> str {
     if index < 26 { "cohort_${alphabet[index..index + 1]}" } else { "cohort_${index + 1}" }
 }
 
+// Only producers still in this round can block a consumer. Repeat until
+// no edge crosses into the batch, including edges in reverse order.
+priv fn defer_consumers(ordered: Vec<str>, remaining: Vec<u64>, dependencies: Vec<DepEdge>, mut batch: Vec<u64>) -> Map<str, str> {
+    let blocked = Map.new<str, str>()
+    let absent = Set.new<str>()
+    for i in remaining {
+        if !batch.contains(i) { let _ = absent.insert(strip_heads_prefix(ordered[i])) }
+    }
+    loop {
+        let changed = false
+        for edge in dependencies {
+            if !absent.contains(edge.producer) { continue }
+            if absent.insert(edge.consumer.clone()) {
+                blocked.insert(edge.consumer.clone(), edge.producer.clone())
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let keep: Vec<u64> = []
+    for i in batch {
+        if !absent.contains(strip_heads_prefix(ordered[i])) { keep.push(i) }
+    }
+    batch = move keep
+    blocked
+}
+
 priv fn split_cohorts(repo: str, base: str, branches: Vec<str>, opts: RunOptions) -> Split needs { std.sys.Fs, std.sys.Process } fails { MergeError } {
     let ordered = prepare_ordered_branches(branches, opts)?.reordered_branches
+    // Ordering deduplicates edges by pair. Retain explicit constraints even
+    // when an inferred edge for the same pair was seen first.
+    let dependencies: Vec<DepEdge> = []
+    for spec in opts.depends_specs {
+        for edge in move parse_depends_spec(spec)? { dependencies.push(move edge) }
+    }
     let ctx = open_repo(repo, base, ordered)?
     let edges: Vec<Vec<u64>> = []
     let remaining: Vec<u64> = []
@@ -67,6 +100,17 @@ priv fn split_cohorts(repo: str, base: str, branches: Vec<str>, opts: RunOptions
         let best: Vec<u64> = []
         let chosen: Vec<u64> = []
         largest_batch(edges, remaining, mut chosen, mut best)
+        let blocked = defer_consumers(ordered, remaining, dependencies, mut best)
+        // A producer can conflict with every one of its consumers. Prefer
+        // the first eligible producer if the entire maximum set was blocked.
+        if best.is_empty() {
+            for i in remaining {
+                best = [i]
+                blocked = defer_consumers(ordered, remaining, dependencies, mut best)
+                if !best.is_empty() { break }
+            }
+            if best.is_empty() { fail MergeError.InvalidInput { detail: "no conflict-free cohort satisfies --depends" } }
+        }
         let batch: Vec<str> = []
         let rest: Vec<u64> = []
         for i in remaining {
@@ -78,7 +122,10 @@ priv fn split_cohorts(repo: str, base: str, branches: Vec<str>, opts: RunOptions
                     for j in best {
                         if edges[i].contains(j) { conflicts.push(ordered[j].clone()) }
                     }
-                    split.deferred.push(DeferredBranch { branch: ordered[i].clone(), conflicts_with: conflicts, reason: "TEXT_CONFLICT" })
+                    let reason = if blocked.get_view(strip_heads_prefix(ordered[i])) is .Some(parent) {
+                        "depends on deferred branch $parent"
+                    } else { "TEXT_CONFLICT" }
+                    split.deferred.push(DeferredBranch { branch: ordered[i].clone(), conflicts_with: conflicts, reason })
                 }
             }
         }

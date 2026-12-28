@@ -356,8 +356,25 @@ priv fn clean_checkout(repo: str) -> bool needs { std.sys.Process } fails { Merg
     run_git_apply_ok(repo, "status", ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty()
 }
 
+// NUL fields keep paths and lock reasons distinct even with embedded newlines.
+// Count the current checkout once, so duplicate checkouts are refused too.
+priv fn other_checkout(listing: str, base: str, here: bool) -> bool {
+    let local = here
+    for field in listing.split("\0") {
+        if field == "branch $base" {
+            if !local { return true }
+            local = false
+        }
+    }
+    false
+}
+
 // Apply and rollback must preflight the same two trees before moving the ref.
 priv fn checkout_refusal(update: CasRefUpdate, sync: bool, consent: bool) -> str needs { std.sys.Process } fails { MergeError } {
+    let list = run_git_apply_ok(update.repo_path, "worktree list", ["worktree", "list", "--porcelain", "-z"])?
+    if other_checkout(list, update.ref_name, sync) {
+        return "base is checked out in another worktree. Run from that checkout to sync it"
+    }
     if !sync { return "" }
     if !clean_checkout(update.repo_path)? {
         return "checked-out base has a dirty worktree or index. Commit or stash changes first"

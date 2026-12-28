@@ -1226,6 +1226,11 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     apply_opts.sync_worktree = true
     apply_opts.author_name = "Train Bot"
     apply_opts.author_email = "train@example.invalid"
+    let linked = std.path.join(root, "linked")
+    let _ = torture_git(repo, ["worktree", "add", "--detach", linked.clone(), "HEAD"])?
+    let remote_apply = run_apply(linked, path, apply_opts)?
+    torture_assert(remote_apply.status == "REFUSED_WORKTREE" && remote_apply.message.contains("another worktree"), "linked apply allowed")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == before && torture_git(repo, ["status", "--porcelain"])?.is_empty(), "linked apply changed base")?
     let landed = run_apply(repo, path, apply_opts)?
     torture_assert(landed.status == "APPLIED", landed.message)?
     torture_assert(torture_git(repo, ["status", "--porcelain"])?.is_empty(), "dirty status after sync")?
@@ -1238,6 +1243,9 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     let denied = run_rollback(repo, rb)?
     torture_assert(denied.status == "REFUSED_WORKTREE" && denied.message.contains("--sync-worktree"), "rollback missing consent")?
     rb.sync_worktree = true
+    let remote_rb = run_rollback(linked, rb)?
+    torture_assert(remote_rb.status == "REFUSED_WORKTREE" && remote_rb.message.contains("another worktree"), "linked rollback allowed")?
+    torture_assert(torture_git(repo, ["rev-parse", "HEAD"])?.trim() == landed.new_base_sha && torture_git(repo, ["status", "--porcelain"])?.is_empty(), "linked rollback changed base")?
     torture_write_text(repo, "ok file.txt", "dirty")?
     let dirty = run_rollback(repo, rb)?
     torture_assert(dirty.status == "REFUSED_WORKTREE" && dirty.message.contains("dirty"), "dirty rollback allowed")?
@@ -1245,7 +1253,7 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     let _ = torture_git(repo, ["restore", "--", "ok file.txt"])?
     let restored = run_rollback(repo, rb)?
     torture_assert(restored.status == "ROLLED_BACK" && torture_git(repo, ["status", "--porcelain"])?.is_empty(), "rollback left stale checkout")?
-    "rollback guard and sync verified, retry=0 evicted 1, retry=1 recovered 1, refused without sync, clean checkout and both identities verified"
+    "linked apply + rollback refused, rollback guard and sync verified, retry=0 evicted 1, retry=1 recovered 1, refused without sync, clean checkout and both identities verified"
 }
 
 pub fn run_torture_9_split() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
@@ -1271,6 +1279,15 @@ pub fn run_torture_9_split() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     torture_assert(plan.cohorts.len() == 2 && plan.cohorts[0].name == "cohort_a" && plan.cohorts[0].branches == branches.slice(0, 5), "wrong cohort")?
     torture_assert(plan.decision == "LAND_PARTIAL" && plan.land_branches == plan.cohorts[0].branches && plan.cohorts[1].branches == ["six"], "wrong landing set")?
     torture_assert(plan.deferred_branches == [DeferredBranch { branch: "six", conflicts_with: ["one"], reason: "TEXT_CONFLICT" }], "wrong deferred edge")?
+    let deps = default_run_options()
+    deps.split = true
+    deps.depends_specs = ["five:four,four:six"]
+    let reduced = run_plan(repo, "main", branches, "true", deps, "")?
+    torture_assert(reduced.land_branches == ["one", "two", "three"] && reduced.deferred_branches.len() == 3, "dependent landed")?
+    for entry in reduced.deferred_branches {
+        if entry.branch == "four" { torture_assert(entry.reason == "depends on deferred branch six", "wrong direct dependency")? }
+        if entry.branch == "five" { torture_assert(entry.reason == "depends on deferred branch four", "wrong transitive dependency")? }
+    }
     let target = RemoteTarget {}
     let before = verify_remote(repo, target, plan.base_commit)?
     torture_assert(before.status == "MATCH" && remote_exit(before) == 0, "missing remote match")?
@@ -1294,7 +1311,7 @@ pub fn run_torture_9_split() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     torture_assert(after.status == "REMOTE_MOVED" && remote_exit(after) == 1 && after.remote_sha == applied.new_base_sha, "remote drift missed")?
     let missing = verify_remote(repo, RemoteTarget { base: "missing" }, plan.base_commit)?
     torture_assert(missing.status == "MISSING" && remote_exit(missing) == 1, "missing ref accepted")?
-    "cohort_a=5 deferred=six conflicts_with=one TEXT_CONFLICT, trailers verbatim, 5/5 second parents, MATCH(0) REMOTE_MOVED(1) MISSING(1)"
+    "two dependents deferred, cohort_a=5 deferred=six conflicts_with=one TEXT_CONFLICT, trailers verbatim, 5/5 second parents, MATCH(0) REMOTE_MOVED(1) MISSING(1)"
 }
 
 /// Runs all 9 adversarial torture & concurrency stress tests against disposable temp git repos.

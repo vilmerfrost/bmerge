@@ -95,3 +95,22 @@ test "split plan trailers and remote" {
         assert run_torture_9_split()?.contains("5/5 second parents")
     }
 }
+
+test "split defers direct and transitive consumers of a deferred producer" {
+    let ordered: Vec<str> = ["a", "p", "c", "leaf"]
+    let reasons = parse_depends_spec("leaf:c,c:p")?
+    let batch: Vec<u64> = [0, 2, 3]
+    let blocked = defer_consumers(ordered, [0, 1, 2, 3], reasons, mut batch)
+    assert batch == [0]
+    assert blocked.get_cloned("c") == .Some("p")
+    assert blocked.get_cloned("leaf") == .Some("c")
+}
+
+test "linked checkout guard counts exact branch fields" {
+    let listing = "worktree /repo\0branch refs/heads/main\0\0worktree /linked\0detached\0\0"
+    assert apply_exit_code("REFUSED_WORKTREE") == 1
+    assert other_checkout(listing, "refs/heads/main", false)
+    assert !other_checkout(listing, "refs/heads/main", true)
+    assert !other_checkout(listing, "refs/heads/ma", false)
+    assert other_checkout("$listing$listing", "refs/heads/main", true)
+}
