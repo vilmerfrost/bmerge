@@ -1,7 +1,7 @@
 # bmerge Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **Slice 2 + Adversarial Torture & Concurrency Stress Pass complete** — Safe Atomic Batch Landing (`bmerge apply`), Transactional CAS Base/Rollback Ref Updates, Rollback (`bmerge rollback`), `BMERGE_OFF=1` Opt-Out, and `bmerge torture-check [--all] [--json]` (`8/8 PASS`) verified and built (`./bmerge`)
+- **Status:** **Slice 2 + Adversarial Torture & Concurrency Stress Pass complete** — Safe Atomic Batch Landing (`bmerge apply`), Transactional CAS Base/Rollback Ref Updates, Rollback (`bmerge rollback`), `BMERGE_OFF=1` Opt-Out, and `bmerge torture-check [--all] [--json]` (`9/9 PASS`) verified and built (`./bmerge`)
 
 ## Milestones
 
@@ -11,15 +11,15 @@
 | **Slice 0:** `bmerge check` & `bmerge bisect` (read-only `git merge-tree` batch fold + `O(log N)` poison & pairwise interaction isolator) | Done | `fold.blood`, `bisect.blood`, `main.blood`, `merge_tests.blood` (`blood check`, `blood lint`, `blood test`, release build all green) |
 | **Slice 1:** Parallel speculative bisect (`--jobs N` via `PoolTasks`) + `bdiff-live` producer-before-consumer ordering (`order.blood`) + atomic train receipt (`bmerge plan`) | Done | `order.blood`, `plan.blood`, thread-safe `Mutex` cache + concurrent bisect halves, `17/17` tests passing, `0` lint findings |
 | **Slice 2:** Safe merge-train conductor integration (`bmerge apply` & `bmerge rollback`) behind `BMERGE_OFF=1` | Done | `apply.blood`, `apply_tests.blood`, receipt integrity & `branch_shas` check, kernel-atomic CAS `git update-ref`, rollback ref, `25/25` tests passing, `0` lint findings |
-| **Adversarial Torture & Concurrency Pass:** `bmerge torture-check [--all] [--json]` | Done | `torture.blood`, `torture_tests.blood`, `38/38` tests passing, `0` lint findings, `8/8 PASS` release CLI torture suite, 4 real concurrency/cleanup/tamper bugs fixed |
+| **Adversarial Torture & Concurrency Pass:** `bmerge torture-check [--all] [--json]` | Done | `torture.blood`, `torture_tests.blood`, `40/40` tests passing, `0` lint findings, `9/9 PASS` release CLI torture suite, 4 real concurrency/cleanup/tamper bugs fixed |
 
 ## Adversarial Torture & Concurrency Stress Pass (`./bmerge torture-check --all`)
 
 - `blood check`: **pass** (`ok: check`)
 - `blood lint`: **pass** (`0` lint findings)
-- `blood test`: **pass** (`38/38` tests passing)
+- `blood test`: **pass** (`40/40` tests passing)
 - `blood build --release -o ./bmerge`: **pass**
-- `./bmerge torture-check --all`: **8/8 PASS**
+- `./bmerge torture-check --all`: **9/9 PASS**
 
 Current coverage includes rejection of dirty and unsynchronized checkouts, clean checkout updates, author and committer overrides, and one-shot gate recovery. See [the CLI guide](README.md#landing-a-train) for the new defaults.
 

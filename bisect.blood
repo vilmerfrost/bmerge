@@ -17,6 +17,8 @@ pub struct PairwiseInteraction {
 
 @derive(Eq, Show)
 pub struct RunOptions {
+    pub split: bool = false,
+    pub meta_path: str = "",
     pub retry_failed: u64 = 1u64,
     pub jobs: u64,
     pub bdiff_json_path: str,

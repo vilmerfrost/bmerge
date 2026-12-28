@@ -9,6 +9,7 @@ pub struct StaleBranchInfo {
 
 @derive(Eq, Show)
 pub struct ApplyOptions {
+    pub meta_path: str = "",
     pub base_override: str,
     pub rollback_ref: str,
     pub refold_cmd: str,
@@ -394,6 +395,7 @@ priv fn sync_checkout(update: CasRefUpdate) needs { std.sys.Process } fails { Me
 }
 
 priv struct MergeCommitSpec {
+    pub trailers: str,
     pub repo_path: str,
     pub tree_sha: str,
     pub parent1: str,
@@ -426,6 +428,10 @@ priv fn create_merge_commit(spec: MergeCommitSpec) -> str needs { std.sys.Proces
     args.push("-m")
     args.push("Landed atomically by bmerge apply (batch=${spec.batch_size}, base=${spec.base_sha})")
 
+    if !spec.trailers.is_empty() {
+        args.push("-m")
+        args.push(spec.trailers.clone())
+    }
     for arg in args { std.sys.arg(mut cmd, arg) }
     let out = run_cmd_apply(cmd)?
     if exit_code_apply(out.status) != 0i64 {
@@ -709,6 +715,8 @@ pub fn run_apply_with_off(
 
     // 2. Read & validate receipt integrity.
     let receipt = read_and_validate_receipt(receipt_path)?
+    if !opts.meta_path.is_empty() { receipt.branch_meta = read_meta(opts.meta_path)? }
+    check_meta(receipt.branch_meta)?
     let base_name = if !opts.base_override.trim().is_empty() {
         opts.base_override.trim()
     } else if !receipt.base.trim().is_empty() {
@@ -926,6 +934,7 @@ pub fn run_apply_with_off(
             continue
         }
         let commit_sha = create_merge_commit(MergeCommitSpec {
+            trailers: branch_trailers(receipt.branch_meta, b),
             repo_path: repo_path.clone(),
             tree_sha: step_trees[i].clone(),
             parent1: cur_commit.clone(),

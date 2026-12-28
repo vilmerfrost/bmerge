@@ -1,0 +1,90 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct Cohort {
+    pub name: str,
+    pub branches: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeferredBranch {
+    pub branch: str,
+    pub conflicts_with: Vec<str>,
+    pub reason: str,
+}
+
+priv struct Split {
+    pub cohorts: Vec<Cohort> = [],
+    pub deferred: Vec<DeferredBranch> = [],
+    pub base_commit: str = "",
+    pub shas: Map<str, str> = Map.new<str, str>(),
+}
+
+// Include the earliest candidate first. Equal-sized solutions keep producer order.
+priv fn largest_batch(edges: Vec<Vec<u64>>, remaining: Vec<u64>, mut chosen: Vec<u64>, mut best: Vec<u64>) {
+    if chosen.len() > best.len() { best = chosen.clone() }
+    for i in 0u64..remaining.len() {
+        if chosen.len() + (remaining.len() - i) <= best.len() { return }
+        let v = remaining[i]
+        let next: Vec<u64> = []
+        for j in i + 1..remaining.len() {
+            if !edges[v].contains(remaining[j]) { next.push(remaining[j]) }
+        }
+        chosen.push(v)
+        largest_batch(edges, next, mut chosen, mut best)
+        let _ = chosen.pop() ?? 0
+    }
+}
+
+priv fn cohort_name(index: u64) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    if index < 26 { "cohort_${alphabet[index..index + 1]}" } else { "cohort_${index + 1}" }
+}
+
+priv fn split_cohorts(repo: str, base: str, branches: Vec<str>, opts: RunOptions) -> Split needs { std.sys.Fs, std.sys.Process } fails { MergeError } {
+    let ordered = prepare_ordered_branches(branches, opts)?.reordered_branches
+    let ctx = open_repo(repo, base, ordered)?
+    let edges: Vec<Vec<u64>> = []
+    let remaining: Vec<u64> = []
+    for i in 0u64..ordered.len() {
+        edges.push([])
+        remaining.push(i)
+        for j in 0u64..i {
+            let a = ctx.branch_commits.get_cloned(ordered[j]) ?? ""
+            let b = ctx.branch_commits.get_cloned(ordered[i]) ?? ""
+            let out = run_cmd_capture(git_cmd(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b]))?
+            let code = exit_code_of(out.status)
+            if code == 1 && !out.stdout.trim().is_empty() {
+                edges[i].push(j)
+                edges[j].push(i)
+            } else if code != 0 {
+                fail MergeError.GitFailed { op: "pairwise merge-tree", detail: out.stderr.trim() }
+            }
+        }
+    }
+    let split = Split { base_commit: ctx.base_commit, shas: ctx.branch_commits }
+    while !remaining.is_empty() {
+        let best: Vec<u64> = []
+        let chosen: Vec<u64> = []
+        largest_batch(edges, remaining, mut chosen, mut best)
+        let batch: Vec<str> = []
+        let rest: Vec<u64> = []
+        for i in remaining {
+            if best.contains(i) { batch.push(ordered[i].clone()) }
+            else {
+                rest.push(i)
+                if split.cohorts.is_empty() {
+                    let conflicts: Vec<str> = []
+                    for j in best {
+                        if edges[i].contains(j) { conflicts.push(ordered[j].clone()) }
+                    }
+                    split.deferred.push(DeferredBranch { branch: ordered[i].clone(), conflicts_with: conflicts, reason: "TEXT_CONFLICT" })
+                }
+            }
+        }
+        let name = cohort_name(split.cohorts.len())
+        split.cohorts.push(Cohort { name, branches: batch })
+        remaining = rest
+    }
+    split
+}

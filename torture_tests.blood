@@ -81,3 +81,17 @@ test "apply identity and bisect retry flags" {
     args.push("-1")
     assert((try parse_cli_args(args)).is_err())
 }
+
+test "split selects maximum even when first candidate conflicts with all others" {
+    let edges: Vec<Vec<u64>> = [[1, 2, 3], [0], [0], [0]]
+    let chosen: Vec<u64> = []
+    let best: Vec<u64> = []
+    largest_batch(edges, [0, 1, 2, 3], mut chosen, mut best)
+    assert best == [1, 2, 3]
+}
+
+test "split plan trailers and remote" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert run_torture_9_split()?.contains("5/5 second parents")
+    }
+}

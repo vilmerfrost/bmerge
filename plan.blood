@@ -8,6 +8,9 @@ pub struct BranchRefState {
 
 @derive(Eq, Show, std.Json)
 pub struct TrainReceipt {
+    pub cohorts: Vec<Cohort> = [],
+    pub deferred_branches: Vec<DeferredBranch> = [],
+    pub branch_meta: Vec<BranchMeta> = [],
     pub schema_version: str,
     pub bmerge_version: str,
     pub mode: str,
@@ -113,7 +116,10 @@ pub fn run_plan(
     opts: RunOptions,
     receipt_path: str,
 ) -> TrainReceipt needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
-    let exec = run_bisect_detailed(repo_path, base_ref, branches, gate_cmd, opts)?
+    let meta = read_meta(opts.meta_path)?
+    let split = if opts.split { split_cohorts(repo_path, base_ref, branches, opts)? } else { Split {} }
+    let candidates = if opts.split { split.cohorts[0].branches.clone() } else { branches.clone() }
+    let exec = run_bisect_detailed(repo_path, base_ref, candidates, gate_cmd, opts)?
     let rep = exec.report
     let decision = compute_train_decision(rep)
 
@@ -127,6 +133,7 @@ pub fn run_plan(
     }
 
     let receipt = TrainReceipt {
+        branch_meta: meta,
         schema_version: "bmerge.train_receipt.v1",
         bmerge_version: version(),
         mode: "plan",
@@ -159,6 +166,25 @@ pub fn run_plan(
         failure_snippet: rep.failure_snippet,
     }
 
+    if opts.split {
+        if receipt.base_commit != split.base_commit { fail MergeError.InvalidInput { detail: "base moved during split" } }
+        for head in receipt.branch_shas {
+            if split.shas.get_cloned(head.branch) != .Some(head.commit_sha.clone()) {
+                fail MergeError.InvalidInput { detail: "branch moved during split" }
+            }
+        }
+        receipt.original_branches = dedup_branches(branches)
+        receipt.total_branches = receipt.original_branches.len()
+        receipt.cohorts = split.cohorts
+        receipt.deferred_branches = split.deferred
+        for d in receipt.deferred_branches {
+            receipt.branch_shas.push(BranchRefState { branch: d.branch.clone(), commit_sha: split.shas.get_cloned(d.branch) ?? "" })
+            receipt.reordered_branches.push(d.branch.clone())
+        }
+        if !receipt.deferred_branches.is_empty() && receipt.decision == "LAND_BATCH" {
+            receipt.decision = "LAND_PARTIAL"
+        }
+    }
     if !receipt_path.trim().is_empty() {
         write_receipt_atomic(receipt_path, receipt)?
     }
@@ -181,6 +207,9 @@ pub fn format_plan_human(receipt: TrainReceipt) -> str {
     out.push("  retries_used: ${receipt.retries_used}, flaky_recovered: ${receipt.flaky_recovered}\n")
     out.push("  timing: fold ${receipt.fold_ms} ms, total ${receipt.total_ms} ms\n")
 
+    for d in receipt.deferred_branches {
+        out.push("  defer ${d.branch} (${d.reason} with ${std.text.join(d.conflicts_with, ", ")})\n")
+    }
     if !receipt.ordering_reasons.is_empty() || !receipt.ordering_cycles.is_empty() {
         let ord_joined = std.text.join(receipt.reordered_branches, ", ")
         out.push("  ORDER: $ord_joined\n")

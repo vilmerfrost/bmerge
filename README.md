@@ -25,6 +25,22 @@ Set `--author-name NAME` and `--author-email EMAIL` to override both author and 
 
 `bisect` and `plan` retry a failing gate once in a fresh checkout before marking a candidate bad. Set `--retry-failed N` to change the number of extra attempts or use `0` to disable retries. Reports count all attempts in `gate_runs_executed`, extra attempts in `retries_used` and candidates saved by retries in `flaky_recovered`.
 
+## Splitting a train and checking the remote
+
+```sh
+bmerge plan --repo . --base main --branches one,two,three --gate-cmd 'blood test' \
+  --overlap-strategy split --branch-meta ../meta.json --receipt ../plan.json --json
+bmerge verify-remote --repo . --expected-sha "$(git rev-parse main)" --json
+```
+
+With `split`, Git checks every branch pair. The planner finds the largest conflict-free set, breaking ties in candidate order after dependency ordering. It repeats on the remainder. The v1 receipt lists `cohorts` by name and branch, and `deferred_branches` with the conflicting members of `cohort_a` and reason `TEXT_CONFLICT`. Only the first cohort goes through the normal fold and gate. Apply uses the resulting `land_branches`. Replan deferred branches against the new base. The exact search can be expensive on large trains.
+
+Pass a JSON object such as `{"one":{"pr":962,"title":"Fix parser","trailers":["Closes #962","Gate-Proof: sha256:abc"]}}`. Plan stores metadata in `branch_meta`. An explicit `apply --branch-meta PATH` replaces that list. Each single-line trailer goes on its branch's merge commit.
+
+Before applying, compare the receipt's base SHA to the remote. `verify-remote` defaults to `--remote origin --base main`. It exits 0 for `MATCH`, 1 for `REMOTE_MOVED` or `MISSING`, and 2 for invalid input or Git failure. This read-only check neither locks the remote nor pushes. Apply still checks local refs and the tree.
+
+Run `./bmerge torture-check --all` for all nine checks (9/9), including the six-branch split, trailers and remote drift.
+
 ## Gate benchmarks
 
 These measurements predate retries. Use `--retry-failed 0` to reproduce the original gate counts.

@@ -1248,7 +1248,56 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     "rollback guard and sync verified, retry=0 evicted 1, retry=1 recovered 1, refused without sync, clean checkout and both identities verified"
 }
 
-/// Runs all 8 adversarial torture & concurrency stress tests against disposable temp git repos.
+pub fn run_torture_9_split() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-split")?
+    let root = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = std.path.join(root, "repo")
+    torture_init_repo(repo)?
+    let bare = std.path.join(root, "remote.git")
+    let _ = torture_git(repo, ["clone", "--bare", ".", bare.clone()])?
+    let _ = torture_git(repo, ["remote", "add", "origin", bare.clone()])?
+    let branches: Vec<str> = ["one", "two", "three", "four", "five", "six"]
+    for b in branches {
+        let path = if b == "one" || b == "six" { "shared.cfg" } else { "$b.txt" }
+        torture_add_main_branch(repo, b, FileSpec { path, content: "$b\n" })?
+    }
+    torture_write_text(root, "meta.json", r#"{"one":{"pr":962,"title":"First","trailers":["Closes #962","Gate-Proof: sha256:abc"]},"two":{"trailers":["Closes #963"]}}"#)?
+    let opts = default_run_options()
+    opts.split = true
+    opts.meta_path = std.path.join(root, "meta.json")
+    let path = std.path.join(root, "plan.json")
+    let plan = run_plan(repo, "main", branches, "true", opts, path)?
+    torture_assert(plan.cohorts.len() == 2 && plan.cohorts[0].name == "cohort_a" && plan.cohorts[0].branches == branches.slice(0, 5), "wrong cohort")?
+    torture_assert(plan.decision == "LAND_PARTIAL" && plan.land_branches == plan.cohorts[0].branches && plan.cohorts[1].branches == ["six"], "wrong landing set")?
+    torture_assert(plan.deferred_branches == [DeferredBranch { branch: "six", conflicts_with: ["one"], reason: "TEXT_CONFLICT" }], "wrong deferred edge")?
+    let target = RemoteTarget {}
+    let before = verify_remote(repo, target, plan.base_commit)?
+    torture_assert(before.status == "MATCH" && remote_exit(before) == 0, "missing remote match")?
+    let apply_opts = default_apply_options()
+    apply_opts.sync_worktree = true
+    let applied = run_apply(repo, path, apply_opts)?
+    torture_assert(applied.status == "APPLIED", applied.message)?
+    let tip = applied.new_base_sha.clone()
+    for i in 0u64..5u64 {
+        let b = plan.land_branches[4 - i]
+        let parent = torture_git(repo, ["rev-parse", "${tip}^2"])?.trim()
+        torture_assert(parent == torture_git(repo, ["rev-parse", b.clone()])?.trim(), "wrong PR parent")?
+        let body = torture_git(repo, ["log", "-1", "--format=%B", tip.clone()])?.trim()
+        if b == "one" { torture_assert(body.ends_with("\n\nCloses #962\nGate-Proof: sha256:abc"), "missing trailers")? }
+        else if b == "two" { torture_assert(body.ends_with("\n\nCloses #963"), "wrong trailer")? }
+        else { torture_assert(!body.contains("Closes"), "trailer leaked")? }
+        tip = torture_git(repo, ["rev-parse", "${tip}^1"])?.trim()
+    }
+    let _ = torture_git(repo, ["push", "origin", "main"])?
+    let after = verify_remote(repo, target, plan.base_commit)?
+    torture_assert(after.status == "REMOTE_MOVED" && remote_exit(after) == 1 && after.remote_sha == applied.new_base_sha, "remote drift missed")?
+    let missing = verify_remote(repo, RemoteTarget { base: "missing" }, plan.base_commit)?
+    torture_assert(missing.status == "MISSING" && remote_exit(missing) == 1, "missing ref accepted")?
+    "cohort_a=5 deferred=six conflicts_with=one TEXT_CONFLICT, trailers verbatim, 5/5 second parents, MATCH(0) REMOTE_MOVED(1) MISSING(1)"
+}
+
+/// Runs all 9 adversarial torture & concurrency stress tests against disposable temp git repos.
 pub fn run_torture_suite(
     bmerge_bin: str,
 ) -> TortureSuiteReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -1294,6 +1343,10 @@ pub fn run_torture_suite(
     let r8 = try run_torture_8_retry_and_sync()
     let t8_end = std.sys.Clock.now()
     cases.push(record_case("torture_8_retry_and_sync", t8_start, t8_end, move r8))
+
+    let t9_start = std.sys.Clock.now()
+    let r9 = try run_torture_9_split()
+    cases.push(record_case("torture_9_split", t9_start, std.sys.Clock.now(), move r9))
 
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64

@@ -1,0 +1,48 @@
+namespace bmerge
+
+@derive(std.Json)
+pub struct RemoteCheck {
+    pub status: str,
+    pub remote: str,
+    pub base: str,
+    pub expected_sha: str,
+    pub remote_sha: str,
+    pub elapsed_ms: u64,
+}
+
+priv fn valid_oid(sha: str) -> bool {
+    if sha.len() != 40 && sha.len() != 64 { return false }
+    for c in sha.chars() {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn remote_exit(check: RemoteCheck) -> u8 {
+    if check.status == "MATCH" { 0u8 } else { 1u8 }
+}
+
+pub struct RemoteTarget {
+    pub remote: str = "origin",
+    pub base: str = "main",
+}
+
+pub fn verify_remote(repo: str, spec: RemoteTarget, expected: str) -> RemoteCheck needs { std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let start = std.sys.Clock.now()
+    let remote = spec.remote
+    let base = spec.base
+    let target = "refs/heads/$base"
+    validate_ref_format(repo, target, "remote base")?
+    let output = run_git_apply_ok(repo, "ls-remote", ["ls-remote", "--refs", "--", remote.clone(), target.clone()])?
+    let sha = ""
+    for line in output.lines() {
+        let fields = line.split("\t")
+        if fields.len() == 2 && fields[1] == target {
+            if !valid_oid(fields[0]) { fail MergeError.InvalidInput { detail: "invalid remote SHA" } }
+            sha = fields[0].clone()
+        }
+    }
+    let status = if sha.is_empty() { "MISSING" } else if sha == expected { "MATCH" } else { "REMOTE_MOVED" }
+    RemoteCheck { status, remote: remote.clone(), base: base.clone(), expected_sha: expected.clone(),
+        remote_sha: sha, elapsed_ms: elapsed_ms_apply(start, std.sys.Clock.now()) }
+}

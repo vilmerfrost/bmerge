@@ -11,6 +11,7 @@ pub enum CliMode {
     Plan,
     Apply,
     Rollback,
+    VerifyRemote,
     TortureCheck,
     Help,
     Version,
@@ -19,6 +20,10 @@ pub enum CliMode {
 @derive(Eq, Show)
 pub struct CliArgs {
     pub mode: CliMode,
+    pub split: bool = false,
+    pub meta_path: str = "",
+    pub remote: str = "origin",
+    pub expected_sha: str = "",
     pub repo: str,
     pub base: str,
     pub branches: Vec<str>,
@@ -42,7 +47,7 @@ pub struct CliArgs {
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--sync-worktree] [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--sync-worktree] [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n\nBisect and plan retry failed gates once by default. Use --retry-failed 0 to disable.\n"
+    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--overlap-strategy split] [--branch-meta PATH] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--branch-meta PATH] [--base REF] [--sync-worktree] [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--sync-worktree] [--dry-run] [--json]\n  bmerge verify-remote --repo PATH [--remote origin] [--base main] --expected-sha SHA [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n\nBisect and plan retry failed gates once by default. Use --retry-failed 0 to disable.\n"
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -127,12 +132,18 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         .Apply
     } else if first == "rollback" {
         .Rollback
+    } else if first == "verify-remote" {
+        .VerifyRemote
     } else if first == "torture-check" {
         .TortureCheck
     } else {
-        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check', 'bisect', 'plan', 'apply', 'rollback', or 'torture-check')" }
+        fail MergeError.InvalidInput { detail: "unknown subcommand '$first' (expected 'check', 'bisect', 'plan', 'apply', 'rollback', 'verify-remote', or 'torture-check')" }
     }
 
+    let split = false
+    let meta_path = ""
+    let remote = "origin"
+    let expected_sha = ""
     let repo = ""
     let base = ""
     let branches: Vec<str> = []
@@ -159,6 +170,20 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         let arg = args[i]
         if arg == "-h" || arg == "--help" {
             return empty_cli_args(.Help)
+        } else if mode == .Plan && arg == "--overlap-strategy" {
+            if take_flag_value(args, i, arg)? != "split" {
+                fail MergeError.InvalidInput { detail: "expected --overlap-strategy split" }
+            }
+            split = true
+            i += 2
+        } else if (mode == .Plan || mode == .Apply) && arg == "--branch-meta" {
+            meta_path = take_flag_value(args, i, arg)?
+            if meta_path.is_empty() { fail MergeError.InvalidInput { detail: "empty --branch-meta" } }
+            i += 2
+        } else if mode == .VerifyRemote && (arg == "--remote" || arg == "--expected-sha") {
+            let value = take_flag_value(args, i, arg)?
+            if arg == "--remote" { remote = value } else { expected_sha = value }
+            i += 2
         } else if arg == "--json" {
             json = true
             i = i + 1u64
@@ -287,6 +312,12 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     }
 
     match mode {
+        .VerifyRemote => {
+            if base.is_empty() { base = "main" }
+            if repo.is_empty() || remote.is_empty() || remote.starts_with("-") || !valid_oid(expected_sha) {
+                fail MergeError.InvalidInput { detail: "verify-remote needs --repo, a remote and a full --expected-sha" }
+            }
+        },
         .TortureCheck | .Help | .Version => {},
         .Apply => {
             if repo.trim().is_empty() {
@@ -325,6 +356,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
 
     CliArgs {
         mode,
+        split, meta_path, remote, expected_sha,
         repo,
         base,
         branches,
@@ -384,6 +416,19 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     opts.depends_specs = parsed.depends
 
     match parsed.mode {
+        .VerifyRemote => {
+            let result = try {
+                verify_remote(parsed.repo, RemoteTarget { remote: parsed.remote, base: parsed.base }, parsed.expected_sha)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
+                    return 2u8
+                },
+            }
+            if parsed.json { write_stdout("${std.json.encode(result)}\n") }
+            else { write_stdout("${result.status} ${result.remote}/${result.base} ${result.remote_sha}\n") }
+            remote_exit(result)
+        },
         .Help => {
             write_stdout(usage_text())
             return 0u8
@@ -425,6 +470,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             0u8
         },
         .Plan => {
+            opts.split = parsed.split
+            opts.meta_path = parsed.meta_path
             let receipt = try {
                 run_plan(parsed.repo, parsed.base, parsed.branches, parsed.gate_cmd, opts, parsed.receipt)?
             } catch {
@@ -442,6 +489,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         },
         .Apply => {
             let apply_opts = default_apply_options()
+            apply_opts.meta_path = parsed.meta_path
             apply_opts.sync_worktree = parsed.sync_worktree
             apply_opts.author_name = parsed.author_name
             apply_opts.author_email = parsed.author_email

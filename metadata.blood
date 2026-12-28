@@ -1,0 +1,50 @@
+namespace bmerge
+
+@derive(Eq, Show, std.Json)
+pub struct BranchMeta {
+    pub branch: str = "",
+    pub pr: u64 = 0,
+    pub title: str = "",
+    pub trailers: Vec<str> = [],
+}
+
+priv fn check_meta(entries: Vec<BranchMeta>) fails { MergeError } {
+    let seen = Set.new<str>()
+    for entry in entries {
+        if entry.branch.is_empty() || !seen.insert(entry.branch.clone()) {
+            fail MergeError.InvalidInput { detail: "duplicate or empty metadata branch" }
+        }
+        for line in entry.trailers {
+            if line.trim().is_empty() || line.contains("\n") || line.contains("\r") || line.contains("\0") {
+                fail MergeError.InvalidInput { detail: "trailers must be nonempty single lines" }
+            }
+        }
+    }
+}
+
+priv fn read_meta(path: str) -> Vec<BranchMeta> needs { std.sys.Fs } fails { MergeError } {
+    let entries: Vec<BranchMeta> = []
+    if path.is_empty() { return entries }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    let obj = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail MergeError.InvalidInput { detail: "cannot read --branch-meta JSON" },
+    }
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let entry = try { std.json.decode<BranchMeta>(std.json.encode(values[i]))? } catch {
+                std.json.Bad { .. } => fail MergeError.InvalidInput { detail: "invalid branch metadata" },
+            }
+            entry.branch = keys[i].clone()
+            entries.push(move entry)
+        }
+    } else { fail MergeError.InvalidInput { detail: "--branch-meta must be an object" } }
+    check_meta(entries)?
+    entries
+}
+
+priv fn branch_trailers(entries: Vec<BranchMeta>, branch: str) -> str {
+    for entry in entries {
+        if entry.branch == branch { return std.text.join(entry.trailers, "\n") }
+    }
+    ""
+}
