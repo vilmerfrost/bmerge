@@ -331,6 +331,7 @@ pub fn run_torture_1_concurrent_cas_apply_race(
         torture_add_main_branch(repo, "lane-alpha", FileSpec { path: "alpha.txt", content: "alpha round $r\n" })?
         torture_add_main_branch(repo, "lane-beta", FileSpec { path: "beta.txt", content: "beta round $r\n" })?
 
+        let _ = torture_git(repo, ["checkout", "--detach"])?
         let receipt_a = std.path.join(tmp_path, "receipt_a.json")
         let receipt_b = std.path.join(tmp_path, "receipt_b.json")
         let plan_a = run_plan(repo, "main", ["lane-alpha"], "true", default_run_options(), receipt_a)?
@@ -567,6 +568,7 @@ pub fn run_torture_2_binary_rename_symlink_mode_batch() -> str needs { std.sys.E
     torture_assert(plan.land_branches == branches, "expected all 6 branches landable")?
 
     let applied = run_apply(repo, receipt_path, ApplyOptions {
+        sync_worktree: true,
         base_override: "main",
         rollback_ref: "refs/bmerge/rollback/t2",
         refold_cmd: "",
@@ -754,6 +756,7 @@ pub fn run_torture_3_16_branch_mixed_chaos() -> str needs { std.sys.Env, std.sys
 
     // Apply atomically onto main
     let applied = run_apply(repo, receipt_path, ApplyOptions {
+        sync_worktree: true,
         base_override: "main",
         rollback_ref: "refs/bmerge/rollback/t3",
         refold_cmd: "",
@@ -939,7 +942,9 @@ pub fn run_torture_5_tampered_receipt_and_rollback_cas() -> str needs { std.sys.
     torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "refs mutated on empty final_tree_sha")?
 
     // (c) Apply legitimate receipt, advance main, then attempt rollback -> MUST be refused by CAS!
-    let applied = run_apply(repo, valid_path, default_apply_options())?
+    let sync_opts = default_apply_options()
+    sync_opts.sync_worktree = true
+    let applied = run_apply(repo, valid_path, sync_opts)?
     torture_assert(applied.status == "APPLIED", "valid receipt apply failed")?
     let landed_sha = applied.new_base_sha
 
@@ -1032,8 +1037,20 @@ pub fn run_torture_6_dirty_worktree_and_bmerge_off() -> str needs { std.sys.Env,
     torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "BMERGE_OFF=1 mutated refs")?
     torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "BMERGE_OFF=1 mutated status")?
 
-    // 3. Real `apply` updates `main` ref while leaving tracked edits, staged index, and untracked files untouched!
+    // Refuse a dirty checked-out base, even with explicit synchronization.
+    let dirty_opts = default_apply_options()
+    dirty_opts.sync_worktree = true
+    dirty_opts.rollback_ref = "refs/bmerge/rollback/dirty"
+    let refused = run_apply(repo, receipt_path, dirty_opts)?
+    torture_assert(refused.status == "REFUSED_WORKTREE" && refused.message.contains("dirty"), "dirty apply was not refused")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs_before, "dirty apply changed refs")?
+    torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "dirty apply changed status")?
+
+    // Another checked-out branch must retain its index and tracked and untracked edits.
+    let _ = torture_git(repo, ["checkout", "-b", "local-work"])?
+
     let applied = run_apply(repo, receipt_path, ApplyOptions {
+        sync_worktree: true,
         base_override: "main",
         rollback_ref: "refs/bmerge/rollback/t6",
         refold_cmd: "",
@@ -1065,7 +1082,7 @@ pub fn run_torture_6_dirty_worktree_and_bmerge_off() -> str needs { std.sys.Env,
     torture_assert(torture_git(repo, ["status", "--porcelain"])? == status_before, "status after rollback differed from pre-plan snapshot")?
     torture_fsck_clean(repo)?
 
-    "plan, BMERGE_OFF=1, apply, and rollback preserved tracked edit + staged index blob + untracked file 100% untouched"
+    "dirty main refused with zero ref changes. On a separate branch, plan, BMERGE_OFF=1, apply, and rollback preserved tracked edit + staged index blob + untracked file 100% untouched"
 }
 
 /// Torture 7: Verify PR-head 2nd-parent preservation for GitHub auto-close, configured Git identity
@@ -1132,6 +1149,7 @@ pub fn run_torture_7_pr_heads_identity_and_btest_gate() -> str needs { std.sys.E
     torture_assert(bad_rb.is_err(), "expected refs/agent-system/* rollback ref to be rejected")?
 
     let applied = run_apply(repo, receipt_path, ApplyOptions {
+        sync_worktree: true,
         base_override: "main",
         rollback_ref: "refs/bmerge/rollback/t7",
         refold_cmd: "",
@@ -1182,7 +1200,41 @@ priv fn record_case(
     }
 }
 
-/// Runs all 6 adversarial torture & concurrency stress tests against disposable temp git repos.
+/// The one-shot gate writes its marker outside the fresh per-attempt checkout.
+pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-retry")?
+    let root = tmp.path()
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = std.path.join(root, "repo")
+    torture_init_repo(repo)?
+    torture_add_main_branch(repo, "innocent", FileSpec { path: "ok.txt", content: "ok" })?
+    let path = std.path.join(root, "plan.json")
+    let opts = default_run_options()
+    opts.retry_failed = 0
+    let bad = run_bisect(repo, "main", ["innocent"], "test -e '$root/off' || { touch '$root/off' && exit 1; }", opts)?
+    torture_assert(bad.poison_branches.len() == 1 && bad.retries_used == 0, "zero retries must keep the original failure")?
+    let plan = run_plan(repo, "main", ["innocent"], "test -e '$root/on' || { touch '$root/on' && exit 1; }", default_run_options(), path)?
+    torture_assert(plan.retries_used == 1 && plan.flaky_recovered == 1 && plan.gate_runs_executed == 2, "missing retry telemetry")?
+    torture_assert(plan.land_branches == ["innocent"] && plan.poison_branches.is_empty(), "recovered branch evicted")?
+    let before = torture_git(repo, ["for-each-ref"])?
+    let apply_opts = default_apply_options()
+    apply_opts.rollback_ref = "refs/bmerge/rollback/clean"
+    let refused = run_apply(repo, path, apply_opts)?
+    torture_assert(refused.status == "REFUSED_WORKTREE" && refused.message.contains("--sync-worktree"), "missing sync consent")?
+    torture_assert(torture_git(repo, ["for-each-ref"])? == before, "refusal mutated refs")?
+    apply_opts.sync_worktree = true
+    apply_opts.author_name = "Train Bot"
+    apply_opts.author_email = "train@example.invalid"
+    let landed = run_apply(repo, path, apply_opts)?
+    torture_assert(landed.status == "APPLIED", landed.message)?
+    torture_assert(torture_git(repo, ["status", "--porcelain"])?.is_empty(), "dirty status after sync")?
+    torture_assert(torture_read_text(std.path.join(repo, "ok.txt"))? == "ok", "missing checkout file")?
+    let ident = torture_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])?.trim()
+    torture_assert(ident == "Train Bot|train@example.invalid|Train Bot|train@example.invalid", "override failed")?
+    "retry=0 evicted 1, retry=1 recovered 1, refused without sync, clean checkout and both identities verified"
+}
+
+/// Runs all 8 adversarial torture & concurrency stress tests against disposable temp git repos.
 pub fn run_torture_suite(
     bmerge_bin: str,
 ) -> TortureSuiteReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -1223,6 +1275,11 @@ pub fn run_torture_suite(
     let r7 = try run_torture_7_pr_heads_identity_and_btest_gate()
     let t7_end = std.sys.Clock.now()
     cases.push(record_case("torture_7_pr_heads_identity_and_btest_gate", t7_start, t7_end, move r7))
+
+    let t8_start = std.sys.Clock.now()
+    let r8 = try run_torture_8_retry_and_sync()
+    let t8_end = std.sys.Clock.now()
+    cases.push(record_case("torture_8_retry_and_sync", t8_start, t8_end, move r8))
 
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64

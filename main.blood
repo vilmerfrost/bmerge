@@ -24,6 +24,10 @@ pub struct CliArgs {
     pub branches: Vec<str>,
     pub gate_cmd: str,
     pub jobs: u64,
+    pub retry_failed: u64 = 1u64,
+    pub author_name: str = "",
+    pub author_email: str = "",
+    pub sync_worktree: bool = false,
     pub bdiff_json: str,
     pub depends: Vec<str>,
     pub receipt: str,
@@ -38,7 +42,7 @@ pub struct CliArgs {
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n"
+    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--sync-worktree] [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n\nBisect and plan retry failed gates once by default. Use --retry-failed 0 to disable.\n"
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -133,6 +137,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     let base = ""
     let branches: Vec<str> = []
     let gate_cmd = ""
+    let retry_failed: u64 = 1u64
+    let author_name = ""
+    let author_email = ""
+    let sync_worktree = false
     let jobs: u64 = 4u64
     let bdiff_json = ""
     let depends: Vec<str> = []
@@ -157,6 +165,35 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         } else if arg == "--all" {
             all = true
             i = i + 1u64
+        } else if mode == .Apply && arg == "--sync-worktree" {
+            sync_worktree = true
+            i += 1
+        } else if mode == .Apply && (arg == "--author-name" || arg == "--author-email"
+            || arg.starts_with("--author-name=") || arg.starts_with("--author-email=")) {
+            let name = arg.starts_with("--author-name")
+            let value = if arg.contains("=") {
+                let start: u64 = if name { 14 } else { 15 }
+                arg[start..arg.len()].trim()
+            } else {
+                let raw = take_flag_value(args, i, arg)?
+                i += 1
+                raw.trim()
+            }
+            if value.is_empty() || value.starts_with("--") {
+                fail MergeError.InvalidInput { detail: "missing author name or email" }
+            }
+            if name { author_name = value } else { author_email = value }
+            i += 1
+        } else if (mode == .Plan || mode == .Bisect) && (arg == "--retry-failed" || arg.starts_with("--retry-failed=")) {
+            let value = if arg == "--retry-failed" {
+                let raw = take_flag_value(args, i, arg)?
+                i += 1
+                raw
+            } else { arg[15..arg.len()].clone() }
+            retry_failed = std.num.parse_u64(value) catch {
+                _ => { fail MergeError.InvalidInput { detail: "--retry-failed requires a nonnegative integer" } },
+            }
+            i += 1
         } else if arg == "--dry-run" {
             dry_run = true
             i = i + 1u64
@@ -293,6 +330,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         branches,
         gate_cmd,
         jobs,
+        retry_failed,
+        author_name,
+        author_email,
+        sync_worktree,
         bdiff_json,
         depends,
         receipt,
@@ -338,6 +379,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 
     let opts = default_run_options()
     opts.jobs = parsed.jobs
+    opts.retry_failed = parsed.retry_failed
     opts.bdiff_json_path = parsed.bdiff_json
     opts.depends_specs = parsed.depends
 
@@ -400,6 +442,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         },
         .Apply => {
             let apply_opts = default_apply_options()
+            apply_opts.sync_worktree = parsed.sync_worktree
+            apply_opts.author_name = parsed.author_name
+            apply_opts.author_email = parsed.author_email
             apply_opts.base_override = parsed.base
             apply_opts.rollback_ref = parsed.rollback_ref
             apply_opts.refold_cmd = parsed.refold_cmd

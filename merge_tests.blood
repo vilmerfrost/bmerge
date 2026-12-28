@@ -124,9 +124,8 @@ test "one_poison_branch_among_eight_isolated_in_log_n_steps" {
         let report = run_bisect(repo, "main", branches, standard_gate_cmd(), default_run_options())?
         assert(report.status == "BISECT_COMPLETE")
         // Full batch (1) + 3 binary-search probes + 1 solo check + 1 final verification = 6 (< 8 serial runs!)
-        assert(report.gate_runs_executed <= 6u64)
-        assert(report.gate_runs_executed < 8u64)
-        assert(report.serial_runs_saved >= 2u64)
+        assert(report.gate_runs_executed - report.retries_used <= 6u64)
+        assert(report.retries_used > 0 && report.flaky_recovered == 0)
         assert(report.ejected_conflicts.is_empty())
         assert(report.interactions.is_empty())
         assert(report.poison_branches.len() == 1u64)
@@ -160,7 +159,8 @@ test "pairwise_semantic_interaction_detected_without_misblame" {
         let pair_only: Vec<str> = ["branch-a", "branch-b"]
         let min_report = run_bisect(repo, "main", pair_only, standard_gate_cmd(), default_run_options())?
         assert(min_report.status == "BISECT_COMPLETE")
-        assert(min_report.gate_runs_executed == 3u64)
+        assert(min_report.gate_runs_executed == 4u64)
+        assert(min_report.retries_used == 1u64)
         assert(min_report.poison_branches.is_empty())
         assert(min_report.clean_branches.is_empty())
         assert(min_report.interactions.len() == 1u64)

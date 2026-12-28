@@ -17,6 +17,7 @@ pub struct PairwiseInteraction {
 
 @derive(Eq, Show)
 pub struct RunOptions {
+    pub retry_failed: u64 = 1u64,
     pub jobs: u64,
     pub bdiff_json_path: str,
     pub depends_specs: Vec<str>,
@@ -40,6 +41,8 @@ pub struct BatchReport {
     pub jobs: u64,
     pub total_branches: u64,
     pub gate_runs_executed: u64,
+    pub retries_used: u64 = 0u64,
+    pub flaky_recovered: u64 = 0u64,
     pub serial_runs_saved: u64,
     pub fold_ms: u64,
     pub total_ms: u64,
@@ -62,6 +65,9 @@ priv struct CachedEval {
 priv struct CacheState {
     pub entries: Map<str, CachedEval>,
     pub gate_runs: u64,
+    pub retry_failed: u64,
+    pub retries_used: u64,
+    pub flaky_recovered: u64,
     pub total_fold_ms: u64,
 }
 
@@ -239,7 +245,8 @@ priv fn eval_uncached_into_mutex(
         return eval
     }
 
-    let outcome = run_gate_on_tree_in_root(ctx, folded.tree_sha, gate_cmd, sandbox_root)?
+    let limit = std.sync.Mutex.with(cache) { mut state => state.retry_failed }
+    let (outcome, retries) = retry_gate_in_root(ctx, folded.tree_sha, gate_cmd, sandbox_root, limit)?
     let eval = CachedEval {
         passed: outcome.passed,
         tree_sha: folded.tree_sha,
@@ -247,7 +254,9 @@ priv fn eval_uncached_into_mutex(
     }
     std.sync.Mutex.with(cache) { mut state =>
         state.total_fold_ms = state.total_fold_ms + folded.fold_ms
-        state.gate_runs = state.gate_runs + 1u64
+        state.gate_runs += 1u64 + retries
+        state.retries_used += retries
+        if outcome.passed && retries > 0 { state.flaky_recovered += 1 }
         if !state.entries.contains(key) {
             state.entries.insert(key.clone(), CachedEval {
                 passed: eval.passed,
@@ -1093,7 +1102,7 @@ pub fn run_bisect_detailed(
     }
 
     // Happy-path check on the already-folded tree avoids a redundant fold!
-    let first_gate = run_gate_on_tree(ctx, initial_fold.tree_sha, gate_cmd)?
+    let (first_gate, retries) = run_gate_with_retries(ctx, initial_fold.tree_sha, gate_cmd, opts.retry_failed)?
     if first_gate.passed {
         let end_ns = std.sys.Clock.now()
         return BisectExecution {
@@ -1105,8 +1114,10 @@ pub fn run_bisect_detailed(
                 final_tree_sha: initial_fold.tree_sha,
                 jobs: opts.jobs,
                 total_branches,
-                gate_runs_executed: 1u64,
-                serial_runs_saved: serial_saved(conflict_free_count, 1u64),
+                gate_runs_executed: 1u64 + retries,
+                retries_used: retries,
+                flaky_recovered: if retries > 0 { 1 } else { 0 },
+                serial_runs_saved: serial_saved(conflict_free_count, 1u64 + retries),
                 fold_ms: initial_fold.fold_ms,
                 total_ms: elapsed_ms_u64(start_ns, end_ns),
                 reordered_branches: ordered,
@@ -1134,7 +1145,10 @@ pub fn run_bisect_detailed(
 
     let cache_mutex = std.sync.Mutex.new(CacheState {
         entries,
-        gate_runs: 1u64,
+        gate_runs: 1u64 + retries,
+        retry_failed: opts.retry_failed,
+        retries_used: retries,
+        flaky_recovered: 0,
         total_fold_ms: initial_fold.fold_ms,
     })
 
@@ -1161,6 +1175,8 @@ pub fn run_bisect_detailed(
             jobs: opts.jobs,
             total_branches,
             gate_runs_executed: final_cache.gate_runs,
+            retries_used: final_cache.retries_used,
+            flaky_recovered: final_cache.flaky_recovered,
             serial_runs_saved: serial_saved(conflict_free_count, final_cache.gate_runs),
             fold_ms: final_cache.total_fold_ms,
             total_ms: elapsed_ms_u64(start_ns, end_ns),
@@ -1208,6 +1224,7 @@ pub fn format_human(report: BatchReport) -> str {
     out.push("  jobs: ${report.jobs}\n")
     out.push("  branches: ${report.total_branches} total, ${report.clean_branches.len()} clean, ${report.ejected_conflicts.len()} text-conflict, ${report.poison_branches.len()} poison, ${report.interactions.len()} pairwise\n")
     out.push("  gates: ${report.gate_runs_executed} executed (${report.serial_runs_saved} serial runs saved)\n")
+    out.push("  retries_used: ${report.retries_used}, flaky_recovered: ${report.flaky_recovered}\n")
     out.push("  timing: fold ${report.fold_ms} ms, total ${report.total_ms} ms\n")
 
     if !report.ordering_reasons.is_empty() || !report.ordering_cycles.is_empty() {

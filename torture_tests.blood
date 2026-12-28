@@ -60,3 +60,24 @@ test "cli_arg_parsing_supports_torture_check_flags" {
     assert(full.all)
     assert(full.json)
 }
+
+test "torture_8_retry_and_sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let detail = run_torture_8_retry_and_sync()?
+        assert(detail.contains("recovered 1"))
+    }
+}
+
+test "apply identity and bisect retry flags" {
+    let parsed = parse_cli_args(["apply", "--repo", ".", "--receipt", "plan", "--sync-worktree",
+        "--author-name", "Train Bot", "--author-email=train@example.invalid"])?
+    assert(parsed.author_name == "Train Bot" && parsed.author_email == "train@example.invalid")
+    assert(parsed.sync_worktree)
+    let args: Vec<str> = ["bisect", "--repo", ".", "--base", "main", "--gate-cmd", "true", "--branches", "a"]
+    assert(parse_cli_args(args)?.retry_failed == 1)
+    args.push("--retry-failed=0")
+    assert(parse_cli_args(args)?.retry_failed == 0)
+    args.push("--retry-failed")
+    args.push("-1")
+    assert((try parse_cli_args(args)).is_err())
+}

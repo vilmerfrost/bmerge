@@ -96,6 +96,7 @@ test "apply_lands_six_clean_branches_atomically_with_rollback_ref_and_clean_fsck
             branches.push(move b)
         }
 
+        let _ = apply_test_git(repo, ["checkout", "--detach"])?
         // Leave dirty developer work in the worktree to prove apply never clobbers worktree files!
         apply_write_file(repo, "README.txt", "uncommitted local edit\n")?
         apply_write_file(repo, "local_notes.tmp", "untracked file\n")?
@@ -180,7 +181,9 @@ test "apply_land_partial_lands_only_five_clean_and_excludes_poison_branch" {
         assert(plan_receipt.poison_branches[0].branch == "lane-4")
         assert(plan_receipt.land_branches == ["lane-1", "lane-2", "lane-3", "lane-5", "lane-6"])
 
-        let applied = run_apply(repo, receipt_path, default_apply_options())?
+        let sync_opts = default_apply_options()
+        sync_opts.sync_worktree = true
+        let applied = run_apply(repo, receipt_path, sync_opts)?
         assert(applied.status == "APPLIED")
         assert(applied.landed_branches == ["lane-1", "lane-2", "lane-3", "lane-5", "lane-6"])
         assert(applied.commits_created.len() == 5u64)
@@ -308,6 +311,7 @@ test "rollback_atomically_restores_main_and_enforces_cas" {
         let _ = run_plan(repo, "main", ["lane-1", "lane-2"], apply_gate_cmd(), default_run_options(), receipt_path)?
 
         let applied = run_apply(repo, receipt_path, ApplyOptions {
+            sync_worktree: true,
             base_override: "main",
             rollback_ref: "refs/bmerge/rollback/rb-test",
             refold_cmd: "",
@@ -552,6 +556,7 @@ test "apply_preserves_pr_head_second_parents_git_identity_and_local_rollback_hyg
 
         // Apply with strictly local refs/bmerge/rollback/<id> + --preserve-pr-heads
         let applied = run_apply(repo, receipt_path, ApplyOptions {
+            sync_worktree: true,
             base_override: "main",
             rollback_ref: "refs/bmerge/rollback/pr-batch-1",
             refold_cmd: "",
@@ -620,10 +625,46 @@ test "plan_and_apply_with_btest_gate_end_to_end" {
         assert(plan_receipt.poison_branches.len() == 1u64)
         assert(plan_receipt.poison_branches[0].branch == "pr-bad")
 
-        let applied = run_apply(repo, receipt_path, default_apply_options())?
+        let sync_opts = default_apply_options()
+        sync_opts.sync_worktree = true
+        let applied = run_apply(repo, receipt_path, sync_opts)?
         assert(applied.status == "APPLIED")
         assert(applied.commits_created.len() == 2u64)
         assert(apply_test_git(repo, ["rev-parse", "${applied.commits_created[0]}^2"])?.trim() == ok1_sha)
         assert(apply_test_git(repo, ["rev-parse", "${applied.commits_created[1]}^2"])?.trim() == ok2_sha)
+    }
+}
+
+test "apply CLI refuses dirty or unsynced main and accepts pre-retry receipts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-sync")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        apply_init_repo(repo)?
+        apply_add_branch(repo, "main", "lane", "added.txt", "added\n")?
+        let before = apply_test_git(repo, ["for-each-ref"])?
+        let path = std.path.join(root, "receipt.json")
+        let plan = run_plan(repo, "main", ["lane"], "true", default_run_options(), "")?
+        let legacy = std.json.encode(plan).replace("\"retries_used\":0,", "").replace("\"flaky_recovered\":0,", "")
+        assert(!legacy.contains("retries_used") && !legacy.contains("flaky_recovered"))
+        std.sys.write_text(path, legacy)?
+        let args: Vec<str> = ["apply", "--repo", repo.clone(), "--receipt", path, "--rollback-ref", "refs/bmerge/rollback/cli"]
+        assert(run_cli(args) == 1u8)
+        assert(apply_test_git(repo, ["for-each-ref"])? == before)
+        args.push("--sync-worktree")
+        apply_write_file(repo, "shared.txt", "local edit\n")?
+        assert(run_cli(args) == 1u8)
+        assert(apply_test_git(repo, ["for-each-ref"])? == before)
+        apply_write_file(repo, "shared.txt", "base-content\n")?
+        args.push("--author-name")
+        args.push("Train Bot")
+        args.push("--author-email")
+        args.push("train@example.invalid")
+        assert(run_cli(args) == 0u8)
+        assert(apply_test_git(repo, ["status", "--porcelain"])?.is_empty())
+        let ident = apply_test_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])?.trim()
+        assert(ident == "Train Bot|train@example.invalid|Train Bot|train@example.invalid")
     }
 }

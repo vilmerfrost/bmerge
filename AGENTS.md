@@ -24,6 +24,6 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bmerge`)
-- Run `./bmerge torture-check --all --json` (`6/6` CAS-race & binary/symlink torture checks) after fold, bisect, plan, apply, or rollback edits.
+- Run `./bmerge torture-check --all --json` (`8/8` CAS-race & binary/symlink torture checks) after fold, bisect, plan, apply, or rollback edits.
 - Preserve atomic compare-and-swap (`CAS`) `apply` and `rollback` guarantees (`--expected-current`), deterministic batch ordering, exit codes (`apply` exits `1` when refused on moved base and `2` on invalid/non-landable receipt), and `BMERGE_OFF=1` scoping (`apply`/`rollback` only; does NOT stop `plan`/`bisect`).
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

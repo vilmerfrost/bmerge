@@ -14,6 +14,9 @@ pub struct ApplyOptions {
     pub refold_cmd: str,
     pub dry_run: bool,
     pub preserve_pr_heads: bool,
+    pub author_name: str = "",
+    pub author_email: str = "",
+    pub sync_worktree: bool = false,
 }
 
 pub fn default_apply_options() -> ApplyOptions {
@@ -324,30 +327,47 @@ priv fn git_config_get_opt(repo_path: str, key: str) -> str needs { std.sys.Proc
 priv struct GitCommitIdentity {
     pub user_name: str,
     pub user_email: str,
-    pub need_fallback_ident: bool,
 }
 
-priv fn resolve_git_commit_identity(repo_path: str) -> GitCommitIdentity needs { std.sys.Process } fails { MergeError } {
-    let cfg_name = git_config_get_opt(repo_path, "user.name")?
-    let cfg_email = git_config_get_opt(repo_path, "user.email")?
-    if !cfg_name.is_empty() && !cfg_email.is_empty() {
-        return GitCommitIdentity {
-            user_name: cfg_name,
-            user_email: cfg_email,
-            need_fallback_ident: false,
-        }
-    }
-    let has_ident = has_git_committer_ident(repo_path)?
+priv fn resolve_git_commit_identity(repo_path: str, opts: ApplyOptions) -> GitCommitIdentity needs { std.sys.Process } fails { MergeError } {
+    let name = opts.author_name.trim()
+    let email = opts.author_email.trim()
+    if name.is_empty() { name = git_config_get_opt(repo_path, "user.name")? }
+    if email.is_empty() { email = git_config_get_opt(repo_path, "user.email")? }
     GitCommitIdentity {
-        user_name: cfg_name,
-        user_email: cfg_email,
-        need_fallback_ident: !has_ident,
+        user_name: if name.is_empty() { "bmerge" } else { name },
+        user_email: if email.is_empty() { "bmerge@localhost" } else { email },
     }
 }
 
-priv fn has_git_committer_ident(repo_path: str) -> bool needs { std.sys.Process } fails { MergeError } {
-    let out = run_cmd_apply(git_cmd_apply(repo_path, ["var", "GIT_COMMITTER_IDENT"]))?
-    exit_code_apply(out.status) == 0i64
+priv fn checked_out_base(repo: str, base: str) -> bool needs { std.sys.Process } fails { MergeError } {
+    if run_git_apply_ok(repo, "check bare", ["rev-parse", "--is-bare-repository"])? == "true" {
+        return false
+    }
+    let head = run_cmd_apply(git_cmd_apply(repo, ["symbolic-ref", "-q", "HEAD"]))?
+    let code = exit_code_apply(head.status)
+    if code == 1i64 { return false }
+    if code != 0i64 { fail MergeError.GitFailed { op: "symbolic-ref HEAD", detail: head.stderr.trim() } }
+    head.stdout.trim() == base
+}
+
+priv fn clean_checkout(repo: str) -> bool needs { std.sys.Process } fails { MergeError } {
+    run_git_apply_ok(repo, "status", ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty()
+}
+
+// Keep concurrent edits safe. A two-tree update refuses to overwrite changed files.
+priv fn sync_checkout(update: CasRefUpdate) needs { std.sys.Process } fails { MergeError } {
+    let repo = update.repo_path
+    let base = update.ref_name
+    let old = update.expected_old_sha
+    let tip = update.new_sha
+    if !checked_out_base(repo, base)? || resolve_commit_strict(repo, "HEAD")? != tip {
+        fail MergeError.GitFailed { op: "sync checkout", detail: "HEAD changed after ref update" }
+    }
+    let _ = run_git_apply_ok(repo, "read-tree", ["read-tree", "-m", "-u", old.clone(), tip.clone()])?
+    if !clean_checkout(repo)? {
+        fail MergeError.GitFailed { op: "sync checkout", detail: "working tree or index changed during apply" }
+    }
 }
 
 priv struct MergeCommitSpec {
@@ -362,18 +382,16 @@ priv struct MergeCommitSpec {
 }
 
 priv fn create_merge_commit(spec: MergeCommitSpec) -> str needs { std.sys.Process } fails { MergeError } {
-    let args: Vec<str> = ["-c", "commit.gpgsign=false"]
-    if !spec.ident.user_name.is_empty() && !spec.ident.user_email.is_empty() {
-        args.push("-c")
-        args.push("user.name=${spec.ident.user_name}")
-        args.push("-c")
-        args.push("user.email=${spec.ident.user_email}")
-    } else if spec.ident.need_fallback_ident {
-        args.push("-c")
-        args.push("user.name=bmerge")
-        args.push("-c")
-        args.push("user.email=bmerge@localhost")
+    // Set both roles on the child even if the caller exported Git identity variables.
+    let cmd = std.sys.command("env")
+    for role in ["AUTHOR", "COMMITTER"] {
+        std.sys.arg(mut cmd, "GIT_${role}_NAME=${spec.ident.user_name}")
+        std.sys.arg(mut cmd, "GIT_${role}_EMAIL=${spec.ident.user_email}")
     }
+    std.sys.arg(mut cmd, "git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, spec.repo_path)
+    let args: Vec<str> = ["-c", "commit.gpgsign=false"]
     args.push("commit-tree")
     args.push(spec.tree_sha.clone())
     args.push("-p")
@@ -385,7 +403,12 @@ priv fn create_merge_commit(spec: MergeCommitSpec) -> str needs { std.sys.Proces
     args.push("-m")
     args.push("Landed atomically by bmerge apply (batch=${spec.batch_size}, base=${spec.base_sha})")
 
-    run_git_apply_ok(spec.repo_path, "commit-tree (${spec.branch_name})", args)?
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = run_cmd_apply(cmd)?
+    if exit_code_apply(out.status) != 0i64 {
+        fail MergeError.GitFailed { op: "commit-tree (${spec.branch_name})", detail: out.stderr.trim() }
+    }
+    out.stdout.trim()
 }
 
 priv struct CasRefUpdate {
@@ -599,7 +622,7 @@ priv fn read_and_validate_receipt(receipt_path: str) -> TrainReceipt needs { std
 /// 3. Compare-and-Swap base verification (`REFUSED_BASE_MOVED`),
 /// 4. Clean merge-commit chain preserving every landed branch's history & verifying `final_tree_sha`,
 /// 5. Single atomic git CAS transaction updating `--base` (and optional `--rollback-ref`).
-/// Never force-pushes and never modifies any worktree files.
+/// A checked-out base requires a clean index and worktree plus explicit synchronization.
 pub fn run_apply(
     repo_path: str,
     receipt_path: str,
@@ -866,7 +889,7 @@ pub fn run_apply_with_off(
     // 7. Build clean 2-parent merge-commit sequence preserving every landed PR head SHA verbatim
     // (second parent = exact verified branch SHA so pushing main auto-closes GitHub PRs cleanly)
     // and explicitly preserving configured `git config user.name` & `user.email`.
-    let commit_ident = resolve_git_commit_identity(repo_path)?
+    let commit_ident = resolve_git_commit_identity(repo_path, opts)?
     let cur_commit = expected_base_sha.clone()
     let commits_created: Vec<str> = []
 
@@ -890,7 +913,6 @@ pub fn run_apply_with_off(
             ident: GitCommitIdentity {
                 user_name: commit_ident.user_name.clone(),
                 user_email: commit_ident.user_email.clone(),
-                need_fallback_ident: commit_ident.need_fallback_ident,
             },
         })?
         if opts.preserve_pr_heads {
@@ -906,9 +928,23 @@ pub fn run_apply_with_off(
         commits_created.push(move commit_sha)
     }
 
+    let sync = checked_out_base(repo_path, full_base_ref)?
+    let refusal = ""
+    if sync {
+        if !clean_checkout(repo_path)? {
+            refusal = "checked-out base has a dirty worktree or index. Commit or stash changes first"
+        } else if !opts.sync_worktree {
+            refusal = "base is checked out. Pass --sync-worktree to update its clean checkout"
+        } else {
+            let _ = run_git_apply_ok(repo_path, "preflight checkout", [
+                "read-tree", "-n", "-m", "-u", expected_base_sha.clone(), cur_commit.clone(),
+            ])?
+        }
+    }
+
     // 8. Atomically CAS-update `--base` AND optional `--rollback-ref` in one all-or-nothing git transaction.
     let reflog_msg = "bmerge apply: land $batch_size branch(es) onto $base_name"
-    let updated = cas_update_ref(CasRefUpdate {
+    let update = CasRefUpdate {
         repo_path: repo_path.clone(),
         ref_name: full_base_ref.clone(),
         new_sha: cur_commit.clone(),
@@ -916,7 +952,8 @@ pub fn run_apply_with_off(
         rollback_ref: rollback_ref_clean.clone(),
         rollback_sha: expected_base_sha.clone(),
         reflog_msg,
-    })?
+    }
+    let updated = refusal.is_empty() && cas_update_ref(update)?
     if !updated {
         let actual_now = resolve_commit_opt(repo_path, full_base_ref)? ?? ""
         let end_ns = std.sys.Clock.now()
@@ -924,7 +961,7 @@ pub fn run_apply_with_off(
             schema_version: "bmerge.apply_receipt.v1",
             bmerge_version: version(),
             mode: "apply",
-            status: "REFUSED_BASE_MOVED",
+            status: if refusal.is_empty() { "REFUSED_BASE_MOVED" } else { "REFUSED_WORKTREE" },
             dry_run: false,
             conductor_opt_out_env: "BMERGE_OFF=1",
             base: base_name.clone(),
@@ -942,18 +979,28 @@ pub fn run_apply_with_off(
             receipt_path: receipt_path.clone(),
             refold_hint,
             rollback_cmd: "",
-            message: "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS update; zero ref changes",
+            message: if refusal.is_empty() {
+                "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS update; zero ref changes"
+            } else { "$refusal. Zero refs changed" },
             elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
         }
     }
 
+    let sync_error = ""
+    if sync {
+        try {
+            sync_checkout(update)?
+        } catch {
+            err => { sync_error = "Refs advanced to $cur_commit but checkout sync failed. Inspect git status. ${err.describe()}" },
+        }
+    }
     let rollback_cmd = "bmerge rollback --repo $repo_path --base $base_name --to $expected_base_sha --expected-current $cur_commit"
     let end_ns = std.sys.Clock.now()
     ApplyReceipt {
         schema_version: "bmerge.apply_receipt.v1",
         bmerge_version: version(),
         mode: "apply",
-        status: "APPLIED",
+        status: if sync_error.is_empty() { "APPLIED" } else { "SYNC_FAILED" },
         dry_run: false,
         conductor_opt_out_env: "BMERGE_OFF=1",
         base: base_name.clone(),
@@ -971,7 +1018,9 @@ pub fn run_apply_with_off(
         receipt_path: receipt_path.clone(),
         refold_hint: "",
         rollback_cmd,
-        message: "applied $batch_size branch(es) atomically to '$base_name' ($expected_base_sha -> $cur_commit)",
+        message: if sync_error.is_empty() {
+            "applied $batch_size branch(es) atomically to '$base_name' ($expected_base_sha -> $cur_commit)"
+        } else { sync_error },
         elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
     }
 }

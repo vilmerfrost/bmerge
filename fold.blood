@@ -472,6 +472,25 @@ pub fn run_gate_on_tree(
     tree_sha: str,
     gate_cmd: str,
 ) -> GateOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let (result, _) = run_gate_with_retries(ctx, tree_sha, gate_cmd, 0u64)?
+    result
+}
+
+pub fn retry_gate_in_root(
+    ctx: RepoContext, tree_sha: str, gate_cmd: str, sandbox_root: str, limit: u64,
+) -> (GateOutcome, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let used: u64 = 0
+    loop {
+        // Each attempt gets its own index, checkout and TMPDIR, even on parallel probes.
+        let outcome = run_gate_on_tree_in_root(ctx, tree_sha, gate_cmd, sandbox_root)?
+        if outcome.passed || used == limit { return (outcome, used) }
+        used += 1
+    }
+}
+
+pub fn run_gate_with_retries(
+    ctx: RepoContext, tree_sha: str, gate_cmd: str, limit: u64,
+) -> (GateOutcome, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
     if gate_cmd.trim().is_empty() {
         fail MergeError.InvalidInput { detail: "gate command must not be empty" }
     }
@@ -488,5 +507,5 @@ pub fn run_gate_on_tree(
     defer std.r#test.TempDir.close_quiet(move tmp)
     defer remove_dir_force(tmp_path)
 
-    run_gate_on_tree_in_root(ctx, tree_sha, gate_cmd, tmp_path)?
+    retry_gate_in_root(ctx, tree_sha, gate_cmd, tmp_path, limit)?
 }

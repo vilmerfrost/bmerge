@@ -31,6 +31,8 @@ pub struct TrainReceipt {
     pub poison_branches: Vec<PoisonBranch>,
     pub interactions: Vec<PairwiseInteraction>,
     pub gate_runs_executed: u64,
+    pub retries_used: u64 = 0u64,
+    pub flaky_recovered: u64 = 0u64,
     pub serial_runs_saved: u64,
     pub fold_ms: u64,
     pub total_ms: u64,
@@ -148,6 +150,8 @@ pub fn run_plan(
         poison_branches: rep.poison_branches,
         interactions: rep.interactions,
         gate_runs_executed: rep.gate_runs_executed,
+        retries_used: rep.retries_used,
+        flaky_recovered: rep.flaky_recovered,
         serial_runs_saved: rep.serial_runs_saved,
         fold_ms: rep.fold_ms,
         total_ms: rep.total_ms,
@@ -174,6 +178,7 @@ pub fn format_plan_human(receipt: TrainReceipt) -> str {
     }
     out.push("  branches: ${receipt.total_branches} total, ${receipt.land_branches.len()} landable, ${receipt.ejected_conflicts.len()} text-conflict, ${receipt.poison_branches.len()} poison, ${receipt.interactions.len()} pairwise\n")
     out.push("  gates: ${receipt.gate_runs_executed} executed (${receipt.serial_runs_saved} serial runs saved)\n")
+    out.push("  retries_used: ${receipt.retries_used}, flaky_recovered: ${receipt.flaky_recovered}\n")
     out.push("  timing: fold ${receipt.fold_ms} ms, total ${receipt.total_ms} ms\n")
 
     if !receipt.ordering_reasons.is_empty() || !receipt.ordering_cycles.is_empty() {

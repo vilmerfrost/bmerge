@@ -5,9 +5,25 @@
 
 bmerge tests a queue of ready branches together instead of one at a time, in [Blood](https://blood-lang.org). It folds them into one tree and runs your gate once. If the gate fails, it finds the branch that broke it, or the two branches that only break together.
 
-Early work: bmerge reports which branches are safe, but it does not merge them for you yet.
+`plan` records the tested tree and branch heads in a receipt. `apply` verifies that receipt and updates the base and optional rollback ref in one compare-and-swap transaction.
+
+## Landing a train
+
+```sh
+receipt=$(mktemp)
+./bmerge plan --repo . --base main --branches lane-1,lane-2 --gate-cmd "make test" --receipt "$receipt"
+./bmerge apply --repo . --receipt "$receipt" --sync-worktree
+```
+
+Keep the receipt outside the checkout. If the target branch is checked out, `apply` exits 1 with `REFUSED_WORKTREE` unless the index and worktree are clean and you pass `--sync-worktree`. This includes untracked files. After the atomic ref update, Git updates the checkout with `read-tree -m -u` and verifies clean status. If concurrent changes prevent synchronization, `SYNC_FAILED` reports the advanced ref and exits 1. Inspect `git status` before proceeding. Bare repos, detached HEAD and other checked-out branches need no sync. Dry runs leave refs and files alone.
+
+Set `--author-name NAME` and `--author-email EMAIL` to override both author and committer on landed commits. Each missing field uses Git's configured value, then `bmerge` or `bmerge@localhost`.
+
+`bisect` and `plan` retry a failing gate once in a fresh checkout before marking a candidate bad. Set `--retry-failed N` to change the number of extra attempts or use `0` to disable retries. Reports count all attempts in `gate_runs_executed`, extra attempts in `retries_used` and candidates saved by retries in `flaky_recovered`.
 
 ## Gate benchmarks
+
+These measurements predate retries. Use `--retry-failed 0` to reproduce the original gate counts.
 
 Median of 3 rounds on an Apple M5, against a train that merges and tests one branch at a time. The gate is a stand-in that takes 1 second. Shorter bars are better. All panels share one scale.
 
@@ -36,7 +52,7 @@ blood build --release -o bmerge    # needs Blood 0.0.23, and git 2.40 or newer t
 
 `check` runs the gate once and exits 1 if the batch is not green. `bisect` goes on to find the cause. It exits 0 even when it finds bad branches, so read its report, or add `--json`.
 
-Branches that conflict as text are dropped before the gate runs. Your branches and checkout are left alone: the gate runs in a temporary copy of the files, which has no `.git`.
+Branches that conflict as text are dropped before the gate runs. Each gate runs in a temporary copy without `.git`. Only `apply` and `rollback` update refs.
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 
