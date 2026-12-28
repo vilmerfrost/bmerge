@@ -15,7 +15,7 @@ receipt=$(mktemp)
 ./bmerge apply --repo . --receipt "$receipt" --sync-worktree
 ```
 
-Keep the receipt outside the checkout. If the target branch is checked out, `apply` exits 1 with `REFUSED_WORKTREE` unless the index and worktree are clean and you pass `--sync-worktree`. This includes untracked files. After the atomic ref update, Git updates the checkout with `read-tree -m -u` and verifies clean status. If concurrent changes prevent synchronization, `SYNC_FAILED` reports the advanced ref and exits 1. Inspect `git status` before proceeding. Bare repos, detached HEAD and other checked-out branches need no sync. Dry runs leave refs and files alone.
+Keep the receipt outside the checkout. If the target branch is checked out, `apply` and `rollback` exit 1 with `REFUSED_WORKTREE` unless the index and worktree are clean and you pass `--sync-worktree`. This includes untracked files. After the atomic ref update, Git updates the checkout with `read-tree -m -u` and verifies clean status. If concurrent changes prevent synchronization, `SYNC_FAILED` reports the advanced ref and exits 1. Inspect `git status` before proceeding. Bare repos, detached HEAD and other checked-out branches need no sync. Dry runs leave refs and files alone.
 
 `--rollback-ref` saves the old base commit. It must be under `refs/bmerge/rollback/`, so `apply` can never write over your branches, tags, remote refs or another tool's refs.
 

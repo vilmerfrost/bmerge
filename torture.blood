@@ -647,6 +647,7 @@ pub fn run_torture_2_binary_rename_symlink_mode_batch() -> str needs { std.sys.E
     let rb = run_rollback(repo, RollbackOptions {
         base_ref: "main",
         to_ref: old_base_sha.clone(),
+        sync_worktree: true,
         expected_current: applied.new_base_sha.clone(),
         dry_run: false,
     })?
@@ -1207,7 +1208,7 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     defer std.r#test.TempDir.close_quiet(move tmp)
     let repo = std.path.join(root, "repo")
     torture_init_repo(repo)?
-    torture_add_main_branch(repo, "innocent", FileSpec { path: "ok.txt", content: "ok" })?
+    torture_add_main_branch(repo, "innocent", FileSpec { path: "ok file.txt", content: "ok" })?
     let path = std.path.join(root, "plan.json")
     let opts = default_run_options()
     opts.retry_failed = 0
@@ -1228,10 +1229,23 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     let landed = run_apply(repo, path, apply_opts)?
     torture_assert(landed.status == "APPLIED", landed.message)?
     torture_assert(torture_git(repo, ["status", "--porcelain"])?.is_empty(), "dirty status after sync")?
-    torture_assert(torture_read_text(std.path.join(repo, "ok.txt"))? == "ok", "missing checkout file")?
+    torture_assert(torture_read_text(std.path.join(repo, "ok file.txt"))? == "ok", "missing checkout file")?
     let ident = torture_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])?.trim()
     torture_assert(ident == "Train Bot|train@example.invalid|Train Bot|train@example.invalid", "override failed")?
-    "retry=0 evicted 1, retry=1 recovered 1, refused without sync, clean checkout and both identities verified"
+    let rb = RollbackOptions {
+        base_ref: "main", to_ref: landed.old_base_sha.clone(), expected_current: landed.new_base_sha.clone(), dry_run: false,
+    }
+    let denied = run_rollback(repo, rb)?
+    torture_assert(denied.status == "REFUSED_WORKTREE" && denied.message.contains("--sync-worktree"), "rollback missing consent")?
+    rb.sync_worktree = true
+    torture_write_text(repo, "ok file.txt", "dirty")?
+    let dirty = run_rollback(repo, rb)?
+    torture_assert(dirty.status == "REFUSED_WORKTREE" && dirty.message.contains("dirty"), "dirty rollback allowed")?
+    torture_assert(torture_git(repo, ["rev-parse", "HEAD"])?.trim() == landed.new_base_sha, "rollback moved HEAD")?
+    let _ = torture_git(repo, ["restore", "--", "ok file.txt"])?
+    let restored = run_rollback(repo, rb)?
+    torture_assert(restored.status == "ROLLED_BACK" && torture_git(repo, ["status", "--porcelain"])?.is_empty(), "rollback left stale checkout")?
+    "rollback guard and sync verified, retry=0 evicted 1, retry=1 recovered 1, refused without sync, clean checkout and both identities verified"
 }
 
 /// Runs all 8 adversarial torture & concurrency stress tests against disposable temp git repos.

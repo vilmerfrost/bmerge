@@ -34,6 +34,7 @@ pub struct RollbackOptions {
     pub base_ref: str,
     pub to_ref: str,
     pub expected_current: str,
+    pub sync_worktree: bool = false,
     pub dry_run: bool,
 }
 
@@ -354,6 +355,29 @@ priv fn clean_checkout(repo: str) -> bool needs { std.sys.Process } fails { Merg
     run_git_apply_ok(repo, "status", ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty()
 }
 
+// Apply and rollback must preflight the same two trees before moving the ref.
+priv fn checkout_refusal(update: CasRefUpdate, sync: bool, consent: bool) -> str needs { std.sys.Process } fails { MergeError } {
+    if !sync { return "" }
+    if !clean_checkout(update.repo_path)? {
+        return "checked-out base has a dirty worktree or index. Commit or stash changes first"
+    }
+    if !consent { return "base is checked out. Pass --sync-worktree to update its clean checkout" }
+    let _ = run_git_apply_ok(update.repo_path, "preflight checkout", [
+        "read-tree", "-n", "-m", "-u", update.expected_old_sha.clone(), update.new_sha.clone(),
+    ])?
+    ""
+}
+
+priv fn finish_checkout(update: CasRefUpdate, sync: bool) -> str needs { std.sys.Process } {
+    if !sync { return "" }
+    try {
+        sync_checkout(update)?
+        ""
+    } catch {
+        err => "Ref moved to ${update.new_sha} but checkout sync failed. Inspect git status. ${err.describe()}",
+    }
+}
+
 // Keep concurrent edits safe. A two-tree update refuses to overwrite changed files.
 priv fn sync_checkout(update: CasRefUpdate) needs { std.sys.Process } fails { MergeError } {
     let repo = update.repo_path
@@ -365,7 +389,7 @@ priv fn sync_checkout(update: CasRefUpdate) needs { std.sys.Process } fails { Me
     }
     let _ = run_git_apply_ok(repo, "read-tree", ["read-tree", "-m", "-u", old.clone(), tip.clone()])?
     if !clean_checkout(repo)? {
-        fail MergeError.GitFailed { op: "sync checkout", detail: "working tree or index changed during apply" }
+        fail MergeError.GitFailed { op: "sync checkout", detail: "working tree or index changed during ref update" }
     }
 }
 
@@ -927,20 +951,6 @@ pub fn run_apply_with_off(
         commits_created.push(move commit_sha)
     }
 
-    let sync = checked_out_base(repo_path, full_base_ref)?
-    let refusal = ""
-    if sync {
-        if !clean_checkout(repo_path)? {
-            refusal = "checked-out base has a dirty worktree or index. Commit or stash changes first"
-        } else if !opts.sync_worktree {
-            refusal = "base is checked out. Pass --sync-worktree to update its clean checkout"
-        } else {
-            let _ = run_git_apply_ok(repo_path, "preflight checkout", [
-                "read-tree", "-n", "-m", "-u", expected_base_sha.clone(), cur_commit.clone(),
-            ])?
-        }
-    }
-
     // 8. Atomically CAS-update `--base` AND optional `--rollback-ref` in one all-or-nothing git transaction.
     let reflog_msg = "bmerge apply: land $batch_size branch(es) onto $base_name"
     let update = CasRefUpdate {
@@ -952,6 +962,8 @@ pub fn run_apply_with_off(
         rollback_sha: expected_base_sha.clone(),
         reflog_msg,
     }
+    let sync = checked_out_base(repo_path, full_base_ref)?
+    let refusal = checkout_refusal(update, sync, opts.sync_worktree)?
     let updated = refusal.is_empty() && cas_update_ref(update)?
     if !updated {
         let actual_now = resolve_commit_opt(repo_path, full_base_ref)? ?? ""
@@ -985,15 +997,9 @@ pub fn run_apply_with_off(
         }
     }
 
-    let sync_error = ""
-    if sync {
-        try {
-            sync_checkout(update)?
-        } catch {
-            err => { sync_error = "Refs advanced to $cur_commit but checkout sync failed. Inspect git status. ${err.describe()}" },
-        }
-    }
+    let sync_error = finish_checkout(update, sync)
     let rollback_cmd = "bmerge rollback --repo $repo_path --base $base_name --to $expected_base_sha --expected-current $cur_commit"
+    if sync { rollback_cmd.push(" --sync-worktree") }
     let end_ns = std.sys.Clock.now()
     ApplyReceipt {
         schema_version: "bmerge.apply_receipt.v1",
@@ -1142,7 +1148,7 @@ pub fn run_rollback(
     }
 
     let reflog_msg = "bmerge rollback: restore $base_name to $target_sha"
-    let updated = cas_update_ref(CasRefUpdate {
+    let update = CasRefUpdate {
         repo_path: repo_path.clone(),
         ref_name: full_base_ref.clone(),
         new_sha: target_sha.clone(),
@@ -1150,7 +1156,10 @@ pub fn run_rollback(
         rollback_ref: "",
         rollback_sha: "",
         reflog_msg,
-    })?
+    }
+    let sync = checked_out_base(repo_path, full_base_ref)?
+    let refusal = checkout_refusal(update, sync, opts.sync_worktree)?
+    let updated = refusal.is_empty() && cas_update_ref(update)?
     if !updated {
         let actual_now = resolve_commit_opt(repo_path, full_base_ref)? ?? ""
         let end_ns = std.sys.Clock.now()
@@ -1158,7 +1167,7 @@ pub fn run_rollback(
             schema_version: "bmerge.apply_receipt.v1",
             bmerge_version: version(),
             mode: "rollback",
-            status: "REFUSED_BASE_MOVED",
+            status: if refusal.is_empty() { "REFUSED_BASE_MOVED" } else { "REFUSED_WORKTREE" },
             dry_run: false,
             conductor_opt_out_env: "BMERGE_OFF=1",
             base: base_name.clone(),
@@ -1176,11 +1185,12 @@ pub fn run_rollback(
             receipt_path: "",
             refold_hint: "",
             rollback_cmd: "",
-            message: "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS rollback; zero refs changed",
+            message: if !refusal.is_empty() { "$refusal. Zero refs changed" } else { "BASE_MOVED: '$base_name' moved concurrently to $actual_now during CAS rollback; zero refs changed" },
             elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
         }
     }
 
+    let sync_error = finish_checkout(update, sync)
     let target_tree = run_git_apply_ok(
         repo_path,
         "rev-parse rollback target tree",
@@ -1191,7 +1201,7 @@ pub fn run_rollback(
         schema_version: "bmerge.apply_receipt.v1",
         bmerge_version: version(),
         mode: "rollback",
-        status: "ROLLED_BACK",
+        status: if sync_error.is_empty() { "ROLLED_BACK" } else { "SYNC_FAILED" },
         dry_run: false,
         conductor_opt_out_env: "BMERGE_OFF=1",
         base: base_name.clone(),
@@ -1209,7 +1219,7 @@ pub fn run_rollback(
         receipt_path: "",
         refold_hint: "",
         rollback_cmd: "",
-        message: "rolled back '$base_name' atomically ($current_sha -> $target_sha)",
+        message: if !sync_error.is_empty() { sync_error } else { "rolled back '$base_name' atomically ($current_sha -> $target_sha)" },
         elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
     }
 }

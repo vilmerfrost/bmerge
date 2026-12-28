@@ -50,7 +50,7 @@ Current coverage includes rejection of dirty and unsynchronized checkouts, clean
   - `LAND_PARTIAL` receipt (1 poison branch ejected, 5 clean) lands strictly the 5 clean branches and excludes the poison branch completely
   - CAS protection (`REFUSED_BASE_MOVED`): advancing `main` after `bmerge plan` refuses cleanly with zero ref changes and emits a `refold_hint` (honoring custom `--refold-cmd`)
   - Stale branch protection (`REFUSED_STALE_BRANCH`): pushing a late unverified commit to any land branch after `bmerge plan` refuses cleanly with exact `stale_branches` attribution and zero ref changes
-  - `bmerge rollback` atomically restores `main` to `old_base_sha` via CAS `git update-ref` (and refuses cleanly with `REFUSED_BASE_MOVED` if `--expected-current` does not match)
+  - `bmerge rollback --sync-worktree` atomically restores `main` to `old_base_sha` via CAS `git update-ref` (and refuses cleanly with `REFUSED_BASE_MOVED` if `--expected-current` does not match)
   - `--dry-run` and `BMERGE_OFF=1` exit cleanly (`0`) with zero ref changes and valid `bmerge.apply_receipt.v1` JSON (`status`, `old_base_sha`, `new_base_sha`, `rollback_sha`, `landed_branches`, `elapsed_ms`)
   - Invalid receipts (`HOLD_ALL` decision, wrong `schema_version`, empty `land_branches`, missing `branch_shas`) are rejected before touching any refs
 - `blood build --release -o ./bmerge`: **pass**
@@ -63,7 +63,7 @@ Current coverage includes rejection of dirty and unsynchronized checkouts, clean
 | `./bmerge apply --json` (after `main` moved) | `REFUSED_BASE_MOVED` | `1` | **12 ms** | 0 ref changes |
 | `./bmerge apply --dry-run --json` | `DRY_RUN` | `0` | **66 ms** | 0 ref changes |
 | `./bmerge apply --rollback-ref ... --json` (6 branches) | `APPLIED` | `0` | **315 ms** | 6 merge commits landed, `git fsck --full --strict` clean |
-| `./bmerge rollback --to <old> --expected-current <new> --json` | `ROLLED_BACK` | `0` | **40 ms** | `main` atomically restored to `old_base_sha` |
+| `./bmerge rollback --sync-worktree --to <old> --expected-current <new> --json` | `ROLLED_BACK` | `0` | **40 ms** | `main` atomically restored to `old_base_sha` |
 
 ## Slice 1 Verification Summary
 

@@ -303,7 +303,7 @@ test "rollback_atomically_restores_main_and_enforces_cas" {
         std.sys.Fs.make_dir_all(repo)?
         apply_init_repo(repo)?
 
-        apply_add_branch(repo, "main", "lane-1", "mod_1.txt", "OK 1\n")?
+        apply_add_branch(repo, "main", "lane-1", "mod 1.txt", "OK 1\n")?
         apply_add_branch(repo, "main", "lane-2", "mod_2.txt", "OK 2\n")?
 
         let old_main = apply_test_git(repo, ["rev-parse", "main"])?.trim()
@@ -341,13 +341,19 @@ test "rollback_atomically_restores_main_and_enforces_cas" {
         assert(dry_rb.status == "DRY_RUN")
         assert(apply_test_git(repo, ["rev-parse", "main"])?.trim() == landed_main)
 
-        // Real CAS rollback restores main to old_main atomically!
-        let rb = run_rollback(repo, RollbackOptions {
-            base_ref: "main",
-            to_ref: old_main.clone(),
-            expected_current: landed_main.clone(),
-            dry_run: false,
-        })?
+        let opts = RollbackOptions {
+            base_ref: "main", to_ref: old_main.clone(), expected_current: landed_main.clone(), dry_run: false,
+        }
+        let refused = run_rollback(repo, opts)?
+        assert(refused.status == "REFUSED_WORKTREE" && refused.message.contains("--sync-worktree"))
+        opts.sync_worktree = true
+        std.sys.write_text(std.path.join(repo, "mod 1.txt"), "edit")?
+        let dirty = run_rollback(repo, opts)?
+        assert(dirty.status == "REFUSED_WORKTREE" && dirty.message.contains("dirty"))
+        assert(apply_test_git(repo, ["rev-parse", "main"])?.trim() == landed_main)
+        let _ = apply_test_git(repo, ["restore", "--", "mod 1.txt"])?
+        let rb = run_rollback(repo, opts)?
+        assert(apply_test_git(repo, ["status", "--porcelain"])?.is_empty())
         assert(rb.schema_version == "bmerge.apply_receipt.v1")
         assert(rb.mode == "rollback")
         assert(rb.status == "ROLLED_BACK")
@@ -355,7 +361,7 @@ test "rollback_atomically_restores_main_and_enforces_cas" {
         assert(rb.new_base_sha == old_main)
         assert(rb.rollback_sha == old_main)
         assert(apply_test_git(repo, ["rev-parse", "main"])?.trim() == old_main)
-        assert(!git_tree_contains_file(repo, "main", "mod_1.txt")?)
+        assert(!git_tree_contains_file(repo, "main", "mod 1.txt")?)
 
         let _ = apply_test_git(repo, ["fsck", "--full", "--strict"])?
     }

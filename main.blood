@@ -42,7 +42,7 @@ pub struct CliArgs {
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--sync-worktree] [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n\nBisect and plan retry failed gates once by default. Use --retry-failed 0 to disable.\n"
+    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--base REF] [--sync-worktree] [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--sync-worktree] [--dry-run] [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n\nBisect and plan retry failed gates once by default. Use --retry-failed 0 to disable.\n"
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -165,7 +165,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         } else if arg == "--all" {
             all = true
             i = i + 1u64
-        } else if mode == .Apply && arg == "--sync-worktree" {
+        } else if (mode == .Apply || mode == .Rollback) && arg == "--sync-worktree" {
             sync_worktree = true
             i += 1
         } else if mode == .Apply && (arg == "--author-name" || arg == "--author-email"
@@ -470,6 +470,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
                 base_ref: parsed.base,
                 to_ref: parsed.to_ref,
                 expected_current: parsed.expected_current,
+                sync_worktree: parsed.sync_worktree,
                 dry_run: parsed.dry_run,
             }
             let receipt = try {
