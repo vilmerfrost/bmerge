@@ -25,5 +25,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Repo-Specific Notes (`bmerge`)
 - Run `./bmerge torture-check --all --json` (`8/8` CAS-race & binary/symlink torture checks) after fold, bisect, plan, apply, or rollback edits.
-- Preserve atomic compare-and-swap (`CAS`) `apply` and `rollback` guarantees (`--expected-current`), deterministic batch ordering, exit codes (`apply` exits `1` when refused on moved base and `2` on invalid/non-landable receipt), and `BMERGE_OFF=1` scoping (`apply`/`rollback` only; does NOT stop `plan`/`bisect`).
+- Preserve atomic compare-and-swap (`CAS`) `apply` and `rollback` guarantees (`--expected-current`), deterministic batch ordering, exit codes (`apply` exits `1` when refused on moved base and `2` on invalid/non-landable receipt), and `BMERGE_OFF=1` scoping (`apply`/`rollback` change nothing, report `REFUSED_OFF` and exit `0`; does NOT stop `plan`/`bisect`).
+- Checked-out base: `apply` exits `1` with `REFUSED_WORKTREE` unless the checkout is clean and `--sync-worktree` is passed. Flaky gates: `plan`/`bisect` retry a failing gate once; `--retry-failed N` sets the extra attempts (`0` disables).
+- `--rollback-ref` is an allowlist: only `refs/bmerge/rollback/<id>`. Keep it that way instead of naming refs to deny.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

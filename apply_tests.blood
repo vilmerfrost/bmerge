@@ -534,24 +534,30 @@ test "apply_preserves_pr_head_second_parents_git_identity_and_local_rollback_hyg
         let plan_receipt = run_plan(repo, "main", ["pr-101", "pr-102"], apply_gate_cmd(), default_run_options(), receipt_path)?
         assert(plan_receipt.decision == "LAND_BATCH")
 
-        // Rollback hygiene: reject refs/agent-system/* and refs/remotes/* with zero ref changes
+        // Rollback hygiene: only refs/bmerge/rollback/* is writable; anything else changes zero refs
         let refs_before = apply_test_git(repo, ["for-each-ref"])?
-        let bad_agent_ref = try run_apply(repo, receipt_path, ApplyOptions {
-            base_override: "main",
-            rollback_ref: "refs/agent-system/forbidden",
-            refold_cmd: "",
-            dry_run: false,
-            preserve_pr_heads: true,
-        })
-        assert(bad_agent_ref.is_err())
-        let bad_remote_ref = try run_apply(repo, receipt_path, ApplyOptions {
-            base_override: "main",
-            rollback_ref: "refs/remotes/origin/main",
-            refold_cmd: "",
-            dry_run: false,
-            preserve_pr_heads: true,
-        })
-        assert(bad_remote_ref.is_err())
+        for outside in [
+            "refs/heads/backup",
+            "refs/tags/v1",
+            "refs/remotes/origin/main",
+            "refs/other-tool/state",
+            "refs/bmerge/rollbacks/lookalike",
+        ] {
+            let refused_by_prefix = try {
+                let _ = run_apply(repo, receipt_path, ApplyOptions {
+                    base_override: "main",
+                    rollback_ref: outside.clone(),
+                    refold_cmd: "",
+                    dry_run: false,
+                    preserve_pr_heads: true,
+                })?
+                false
+            } catch {
+                MergeError.InvalidInput { detail } => detail.contains("must be under 'refs/bmerge/rollback/'"),
+                _ => ?,
+            }
+            assert(refused_by_prefix)
+        }
         assert(apply_test_git(repo, ["for-each-ref"])? == refs_before)
 
         // Apply with strictly local refs/bmerge/rollback/<id> + --preserve-pr-heads
@@ -583,7 +589,7 @@ test "apply_preserves_pr_head_second_parents_git_identity_and_local_rollback_hyg
         // Rollback ref is strictly local under refs/bmerge/rollback/
         let all_refs = apply_test_git(repo, ["for-each-ref", "--format=%(refname)"])?
         assert(all_refs.contains("refs/bmerge/rollback/pr-batch-1"))
-        assert(!all_refs.contains("refs/agent-system/"))
+        assert(!all_refs.contains("refs/other-tool/"))
         let _ = apply_test_git(repo, ["fsck", "--full", "--strict"])?
     }
 }

@@ -17,6 +17,10 @@ receipt=$(mktemp)
 
 Keep the receipt outside the checkout. If the target branch is checked out, `apply` exits 1 with `REFUSED_WORKTREE` unless the index and worktree are clean and you pass `--sync-worktree`. This includes untracked files. After the atomic ref update, Git updates the checkout with `read-tree -m -u` and verifies clean status. If concurrent changes prevent synchronization, `SYNC_FAILED` reports the advanced ref and exits 1. Inspect `git status` before proceeding. Bare repos, detached HEAD and other checked-out branches need no sync. Dry runs leave refs and files alone.
 
+`--rollback-ref` saves the old base commit. It must be under `refs/bmerge/rollback/`, so `apply` can never write over your branches, tags, remote refs or another tool's refs.
+
+Set `BMERGE_OFF=1` to stop `apply` and `rollback`. They change nothing, report `REFUSED_OFF` and exit 0. `plan` and `bisect` still run.
+
 Set `--author-name NAME` and `--author-email EMAIL` to override both author and committer on landed commits. Each missing field uses Git's configured value, then `bmerge` or `bmerge@localhost`.
 
 `bisect` and `plan` retry a failing gate once in a fresh checkout before marking a candidate bad. Set `--retry-failed N` to change the number of extra attempts or use `0` to disable retries. Reports count all attempts in `gate_runs_executed`, extra attempts in `retries_used` and candidates saved by retries in `flaky_recovered`.
@@ -41,7 +45,7 @@ One at a time was faster for 8 lanes with two bad ones, and for 8 lanes where tw
 ## Build
 
 ```sh
-blood build --release -o bmerge    # needs Blood 0.0.23, and git 2.40 or newer to run
+blood build --release -o bmerge    # needs Blood 0.0.25, and git 2.40 or newer to run
 ```
 
 ## Use

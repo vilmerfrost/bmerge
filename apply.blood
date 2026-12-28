@@ -293,6 +293,10 @@ priv fn merge_tree_write(spec: MergeTreeSpec) -> str needs { std.sys.Process } f
     fail MergeError.GitFailed { op: "merge-tree (${spec.branch_name})", detail: fallback }
 }
 
+/// The only namespace `--rollback-ref` may write. An allowlist keeps branches, tags, remote-tracking
+/// refs and every other tool's refs out of reach without having to name them.
+pub const ROLLBACK_REF_PREFIX: str = "refs/bmerge/rollback/"
+
 priv fn validate_rollback_ref_hygiene(
     repo_path: str,
     rollback_ref: str,
@@ -304,14 +308,9 @@ priv fn validate_rollback_ref_hygiene(
             detail: "--rollback-ref must not equal target base ref '$full_base_ref'",
         }
     }
-    if rollback_ref.starts_with("refs/agent-system/") {
+    if !rollback_ref.starts_with(ROLLBACK_REF_PREFIX) {
         fail MergeError.InvalidInput {
-            detail: "--rollback-ref must never write under 'refs/agent-system/'; use strictly local 'refs/bmerge/rollback/<id>'",
-        }
-    }
-    if rollback_ref.starts_with("refs/remotes/") {
-        fail MergeError.InvalidInput {
-            detail: "--rollback-ref must be strictly local (never under 'refs/remotes/')",
+            detail: "--rollback-ref must be under '$ROLLBACK_REF_PREFIX' (got '$rollback_ref')",
         }
     }
 }

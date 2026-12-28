@@ -1086,7 +1086,7 @@ pub fn run_torture_6_dirty_worktree_and_bmerge_off() -> str needs { std.sys.Env,
 }
 
 /// Torture 7: Verify PR-head 2nd-parent preservation for GitHub auto-close, configured Git identity
-/// preservation, strict local rollback ref hygiene (no `refs/agent-system/*`), and `btest` gate
+/// preservation, strict local rollback ref hygiene (only `refs/bmerge/rollback/*`), and `btest` gate
 /// integration end-to-end.
 pub fn run_torture_7_pr_heads_identity_and_btest_gate() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
     let tmp = torture_make_temp("bmerge-t7-pr-btest")?
@@ -1138,15 +1138,15 @@ pub fn run_torture_7_pr_heads_identity_and_btest_gate() -> str needs { std.sys.E
     torture_assert(plan.land_branches == ["pr-alpha", "pr-beta"], "expected pr-alpha and pr-beta clean")?
     torture_assert(plan.poison_branches.len() == 1u64 && plan.poison_branches[0].branch == "pr-poison", "expected pr-poison isolated")?
 
-    // Reject non-local / refs/agent-system/* rollback refs
+    // Reject rollback refs outside refs/bmerge/rollback/
     let bad_rb = try run_apply(repo, receipt_path, ApplyOptions {
         base_override: "main",
-        rollback_ref: "refs/agent-system/illegal",
+        rollback_ref: "refs/other-tool/illegal",
         refold_cmd: "",
         dry_run: false,
         preserve_pr_heads: true,
     })
-    torture_assert(bad_rb.is_err(), "expected refs/agent-system/* rollback ref to be rejected")?
+    torture_assert(bad_rb.is_err(), "expected a rollback ref outside refs/bmerge/rollback/ to be rejected")?
 
     let applied = run_apply(repo, receipt_path, ApplyOptions {
         sync_worktree: true,
