@@ -114,3 +114,27 @@ test "linked checkout guard counts exact branch fields" {
     assert !other_checkout(listing, "refs/heads/ma", false)
     assert other_checkout("$listing$listing", "refs/heads/main", true)
 }
+
+test "torture_10_stacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !torture_stacks()?.is_empty()
+    }
+}
+
+test "torture_11_history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !torture_history()?.is_empty()
+    }
+}
+
+test "torture_12_dependencies" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !torture_dependencies()?.is_empty()
+    }
+}
+
+test "torture_13_signals" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("./bmerge")? { assert !torture_signals(std.sys.Fs.resolve("./bmerge")?)?.is_empty() }
+    }
+}

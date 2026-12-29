@@ -8,6 +8,12 @@ pub struct BranchRefState {
 
 @derive(Eq, Show, std.Json)
 pub struct TrainReceipt {
+    pub gate_cmd: str = "",
+    pub depends_specs: Vec<str> = [],
+    pub split: bool = false,
+    pub meta_path: str = "",
+    pub bdiff_json_path: str = "",
+    pub retry_failed: u64 = 1u64,
     pub cohorts: Vec<Cohort> = [],
     pub deferred_branches: Vec<DeferredBranch> = [],
     pub branch_meta: Vec<BranchMeta> = [],
@@ -58,12 +64,7 @@ priv fn compute_train_decision(report: BatchReport) -> str {
 }
 
 pub fn format_receipt_json(receipt: TrainReceipt) -> str {
-    let compact = std.json.encode<TrainReceipt>(receipt)
-    try {
-        std.json.format_pretty(compact)?
-    } catch {
-        std.json.Bad { .. } => compact,
-    }
+    std.json.encode<TrainReceipt>(receipt)
 }
 
 /// Atomically writes the deterministic merge-train decision receipt to `receipt_path`.
@@ -119,7 +120,20 @@ pub fn run_plan(
     let meta = read_meta(opts.meta_path)?
     let split = if opts.split { split_cohorts(repo_path, base_ref, branches, opts)? } else { Split {} }
     let candidates = if opts.split { split.cohorts[0].branches.clone() } else { branches.clone() }
-    let exec = run_bisect_detailed(repo_path, base_ref, candidates, gate_cmd, opts)?
+    let run_opts = opts.clone()
+    if opts.split {
+        // Validate against the full input, then pass only this cohort's edges.
+        run_opts.depends_specs.clear()
+        for e in explicit_dependencies(branches, opts.depends_specs)? {
+            for b in candidates {
+                if strip_heads_prefix(b) == e.consumer {
+                    run_opts.depends_specs.push("${e.consumer}:${e.producer}")
+                    break
+                }
+            }
+        }
+    }
+    let exec = run_bisect_detailed(repo_path, base_ref, candidates, gate_cmd, run_opts)?
     let rep = exec.report
     let decision = compute_train_decision(rep)
 
@@ -133,6 +147,9 @@ pub fn run_plan(
     }
 
     let receipt = TrainReceipt {
+        gate_cmd: gate_cmd.clone(), depends_specs: opts.depends_specs.clone(),
+        split: opts.split, meta_path: opts.meta_path.clone(),
+        bdiff_json_path: opts.bdiff_json_path.clone(), retry_failed: opts.retry_failed,
         branch_meta: meta,
         schema_version: "bmerge.train_receipt.v1",
         bmerge_version: version(),
@@ -185,6 +202,7 @@ pub fn run_plan(
             receipt.decision = "LAND_PARTIAL"
         }
     }
+    for d in move rep.deferred_branches { receipt.deferred_branches.push(move d) }
     if !receipt_path.trim().is_empty() {
         write_receipt_atomic(receipt_path, receipt)?
     }
@@ -208,7 +226,8 @@ pub fn format_plan_human(receipt: TrainReceipt) -> str {
     out.push("  timing: fold ${receipt.fold_ms} ms, total ${receipt.total_ms} ms\n")
 
     for d in receipt.deferred_branches {
-        out.push("  defer ${d.branch} (${d.reason} with ${std.text.join(d.conflicts_with, ", ")})\n")
+        let suffix = if d.conflicts_with.is_empty() { "" } else { " with ${std.text.join(d.conflicts_with, ", ")}" }
+        out.push("  defer ${d.branch} (${d.reason}$suffix)\n")
     }
     if !receipt.ordering_reasons.is_empty() || !receipt.ordering_cycles.is_empty() {
         let ord_joined = std.text.join(receipt.reordered_branches, ", ")

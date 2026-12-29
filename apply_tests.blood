@@ -336,6 +336,7 @@ test "rollback_atomically_restores_main_and_enforces_cas" {
             base_ref: "main",
             to_ref: "refs/bmerge/rollback/rb-test",
             expected_current: landed_main.clone(),
+            sync_worktree: true,
             dry_run: true,
         })?
         assert(dry_rb.status == "DRY_RUN")
@@ -389,6 +390,7 @@ test "apply_dry_run_and_bmerge_off_make_zero_ref_changes_and_match_json_schema" 
         let dry = run_apply(repo, receipt_path, ApplyOptions {
             base_override: "main",
             rollback_ref: "refs/bmerge/rollback/dry",
+            sync_worktree: true,
             refold_cmd: "",
             dry_run: true,
             preserve_pr_heads: true,
@@ -627,7 +629,7 @@ test "plan_and_apply_with_btest_gate_end_to_end" {
 
         let gate_cmd = match std.sys.which("btest", .BinaryOnly) {
             .Some(btest_bin) => "$btest_bin pytest tests/ --engine bpy --no-cache --cache-dir $cache_dir",
-            .None => r#"python3 -c 'import glob, sys; [sys.exit(1) for p in glob.glob("tests/test_*.py") if "== 5" in open(p).read() and "2 + 2" in open(p).read()]'"#,
+            .None => "test ! -f tests/test_bad.py",
         }
         let receipt_path = std.path.join(root, "btest-plan.json")
         let plan_receipt = run_plan(repo, "main", ["pr-ok-1", "pr-bad", "pr-ok-2"], gate_cmd, default_run_options(), receipt_path)?
@@ -678,5 +680,39 @@ test "apply CLI refuses dirty or unsynced main and accepts pre-retry receipts" {
         assert(apply_test_git(repo, ["status", "--porcelain"])?.is_empty())
         let ident = apply_test_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])?.trim()
         assert(ident == "Train Bot|train@example.invalid|Train Bot|train@example.invalid")
+    }
+}
+
+test "refold command replays quoted gate, dependency and split metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Fs.exists("./bmerge")? {
+            let tmp = std.r#test.TempDir.with_prefix("bmerge-refold")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let repo = tmp.join("repo's checkout")?
+            std.sys.Fs.make_dir_all(repo)?
+            apply_init_repo(repo)?
+            apply_add_branch(repo, "main", "a", "a", "a")?
+            apply_add_branch(repo, "main", "b", "b", "b")?
+            let opts = default_run_options()
+            opts.split = true
+            opts.depends_specs = ["b:a"]
+            opts.retry_failed = 0
+            opts.meta_path = tmp.join("branch metadata.json")?
+            std.sys.write_text(opts.meta_path, r#"{"b":{"trailers":["Reviewed: yes"]}}"#)?
+            let path = tmp.join("train's plan.json")?
+            let gate = "test 'a b' = 'a b' && test -f b"
+            let plan = run_plan(repo, "main", ["b", "a"], gate, opts, path)?
+            assert format_receipt_json(plan).lines().len() == 1
+            let _ = apply_test_git(repo, ["commit", "--allow-empty", "-m", "advance"])?
+            let refused = run_apply(repo, path, default_apply_options())?
+            assert refused.status == "REFUSED_BASE_MOVED" && refused.refold_hint.starts_with("bmerge plan ")
+            let cmd = std.sys.shell_command("PATH=\"$$PWD:$$PATH\" BLOODTOOLS_TELEMETRY=0 ${refused.refold_hint}")
+            let _ = std.sys.Process.run(cmd)?
+            let fresh = read_and_validate_receipt(path)?
+            assert fresh.base_commit != plan.base_commit && fresh.gate_cmd == gate
+            assert fresh.original_branches == ["b", "a"] && fresh.land_branches == ["a", "b"]
+            assert fresh.split && fresh.depends_specs == opts.depends_specs && fresh.retry_failed == 0
+            assert fresh.branch_meta == plan.branch_meta
+        }
     }
 }

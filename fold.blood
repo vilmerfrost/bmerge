@@ -39,15 +39,10 @@ pub struct RepoContext {
     pub base_ref: str,
     pub base_commit: str,
     pub base_tree: str,
-    pub merge_bases: Map<str, str>,
     pub branch_commits: Map<str, str>,
 }
 
 pub fn RepoContext.clone_ctx(ctx: RepoContext) -> RepoContext {
-    let mb_copy = Map.new<str, str>()
-    ctx.merge_bases.for_each { k, v =>
-        mb_copy.insert(k.clone(), v.clone())
-    }
     let bc_copy = Map.new<str, str>()
     ctx.branch_commits.for_each { k, v =>
         bc_copy.insert(k.clone(), v.clone())
@@ -58,7 +53,6 @@ pub fn RepoContext.clone_ctx(ctx: RepoContext) -> RepoContext {
         base_ref: ctx.base_ref.clone(),
         base_commit: ctx.base_commit.clone(),
         base_tree: ctx.base_tree.clone(),
-        merge_bases: mb_copy,
         branch_commits: bc_copy,
     }
 }
@@ -67,8 +61,6 @@ pub fn RepoContext.clone_ctx(ctx: RepoContext) -> RepoContext {
 pub struct GateOutcome {
     pub passed: bool,
     pub exit_code: i64,
-    pub stdout: str,
-    pub stderr: str,
     pub failure_snippet: str,
     pub elapsed_ms: u64,
 }
@@ -131,19 +123,6 @@ priv fn resolve_commit(repo_path: str, ref_name: str) -> str needs { std.sys.Pro
     out.stdout.trim()
 }
 
-priv fn compute_merge_base(repo_path: str, base_commit: str, branch: str) -> str needs { std.sys.Process } fails { MergeError } {
-    let args: Vec<str> = ["merge-base", base_commit.clone(), branch.clone()]
-    let out = run_cmd_capture(git_cmd(repo_path, args))?
-    if exit_code_of(out.status) != 0i64 {
-        return base_commit.clone()
-    }
-    let mb = out.stdout.trim()
-    if mb.is_empty() {
-        return base_commit.clone()
-    }
-    mb
-}
-
 /// Validates repository, base ref, and all candidate branches without mutating any refs or worktrees.
 pub fn open_repo(repo_path: str, base_ref: str, branches: Vec<str>) -> RepoContext needs { std.sys.Process } fails { MergeError } {
     if repo_path.trim().is_empty() {
@@ -159,16 +138,11 @@ pub fn open_repo(repo_path: str, base_ref: str, branches: Vec<str>) -> RepoConte
     let base_tree_args: Vec<str> = ["rev-parse", "--verify", "${base_commit}^{tree}"]
     let base_tree = run_git_ok(repo_path, "rev-parse base tree", base_tree_args)?
 
-    let merge_bases = Map.new<str, str>()
     let branch_commits = Map.new<str, str>()
     for b in branches {
         let sha = resolve_commit(repo_path, b)?
         if !branch_commits.contains(b) {
             branch_commits.insert(b.clone(), move sha)
-        }
-        if !merge_bases.contains(b) {
-            let mb = compute_merge_base(repo_path, base_commit, b)?
-            merge_bases.insert(b.clone(), move mb)
         }
     }
 
@@ -178,7 +152,6 @@ pub fn open_repo(repo_path: str, base_ref: str, branches: Vec<str>) -> RepoConte
         base_ref: base_ref.clone(),
         base_commit,
         base_tree,
-        merge_bases,
         branch_commits,
     }
 }
@@ -218,16 +191,16 @@ priv fn dedup_paths(tokens: Vec<str>, skip_first: bool) -> Vec<str> {
     out
 }
 
-priv fn make_fold_commit(repo_path: str, tree_sha: str, parent_sha: str) -> str needs { std.sys.Process } fails { MergeError } {
+priv fn make_fold_commit(ctx: RepoContext, tree_sha: str, parent_sha: str, branch_sha: str) -> str needs { std.sys.Process } fails { MergeError } {
     let args: Vec<str> = [
         "-c", "user.name=bmerge",
         "-c", "user.email=bmerge@localhost",
         "commit-tree",
         tree_sha.clone(),
-        "-p", parent_sha.clone(),
+        "-p", parent_sha.clone(), "-p", branch_sha.clone(),
         "-m", "bmerge speculative fold",
     ]
-    run_git_ok(repo_path, "commit-tree", args)?
+    run_git_ok(ctx.repo_path, "commit-tree", args)?
 }
 
 /// Iteratively folds an ordered list of candidate branches onto `ctx.base_tree` via read-only
@@ -243,10 +216,8 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
 
     for idx in 0u64..n_branches {
         let b = branches[idx]
-        let mb = if ctx.merge_bases.get_view(b) is .Some(cached) {
-            cached.to_owned()
-        } else {
-            compute_merge_base(ctx.repo_path, ctx.base_commit, b)?
+        let .Some(sha) = ctx.branch_commits.get_cloned(b) else {
+            fail MergeError.InvalidInput { detail: "missing recorded commit for '$b'" }
         }
 
         let args: Vec<str> = [
@@ -255,9 +226,8 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
             "--name-only",
             "--no-messages",
             "-z",
-            "--merge-base=$mb",
             acc_commit.clone(),
-            b.clone(),
+            sha.clone(),
         ]
         let out = run_cmd_capture(git_cmd(ctx.repo_path, args))?
         let code = exit_code_of(out.status)
@@ -272,7 +242,7 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
             }
             acc_tree = tokens[0].trim()
             if idx + 1u64 < n_branches {
-                acc_commit = make_fold_commit(ctx.repo_path, acc_tree, acc_commit)?
+                acc_commit = make_fold_commit(ctx, acc_tree, acc_commit, sha)?
             }
             included.push(b.clone())
         } else if code == 1i64 && !out.stdout.trim().is_empty() {
@@ -303,28 +273,19 @@ pub fn fold_branches(ctx: RepoContext, branches: Vec<str>) -> FoldResult needs {
     }
 }
 
-priv fn clip_prefix(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes {
-        return s.clone()
-    }
-    let cut = s.floor_char_boundary(max_bytes)
-    s[0..cut].clone()
+// Only a bounded suffix of the disposable log enters memory, even on parallel failures.
+priv fn gate_tail(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd)?
+    let size = std.sys.Fs.size(fd)?
+    let count = std.num.min(size, 4096u64)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, size - count, count, mut bytes)?
+    std.text.from_utf8_lossy(bytes.view_of())
 }
 
-priv fn make_failure_snippet(status: std.sys.Exit, stdout: str, stderr: str) -> str {
-    let sample_cap: u64 = 4096u64
-    let full = ""
-    let err_trim = clip_prefix(stderr, sample_cap).trim()
-    let out_trim = clip_prefix(stdout, sample_cap).trim()
-    if !err_trim.is_empty() {
-        full.push(err_trim)
-    }
-    if !out_trim.is_empty() {
-        if !full.is_empty() {
-            full.push("\n")
-        }
-        full.push(out_trim)
-    }
+priv fn make_failure_snippet(status: std.sys.Exit, tail: str) -> str {
+    let full = tail.trim()
     if full.is_empty() {
         return match status {
             .Signal { number } => "gate command terminated by signal $number",
@@ -336,9 +297,37 @@ priv fn make_failure_snippet(status: std.sys.Exit, stdout: str, stderr: str) -> 
     if full.len() <= max_bytes {
         return full
     }
-    let cut = full.floor_char_boundary(max_bytes)
-    let prefix = full[0..cut].clone()
-    "${prefix}..."
+    let start = full.len() - max_bytes
+    while !full.is_char_boundary(start) { start += 1 }
+    if full.byte(start - 1) != 10u8 {
+        if (try full.find_from("\n", start)) is .Ok(pos) { start = pos + 1 }
+    }
+    full[start..full.len()].clone()
+}
+
+// A cancelled CLI scope stops every active process group before its checkout is removed.
+priv fn run_gate_process(cmd: std.sys.Command, log: str) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    })?
+    loop {
+        let .Some(active) = std.sys.IoChild.abort_if_cancelled(move child) else {
+            fail std.sys.io_of(std.os.EINTR, "gate interrupted")
+        }
+        child = move active
+        match try std.sys.IoChild.wait_within(mut child, 20_000_000u64) {
+            .Ok(.None) => {},
+            .Ok(.Some(status)) => {
+                std.sys.IoChild.abort(move child)
+                return status
+            },
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                fail e.clone()
+            },
+        }
+    }
 }
 
 /// Removes a temporary directory tree forcefully, repairing restrictive permissions (e.g. `chmod 000`
@@ -443,22 +432,21 @@ pub fn run_gate_on_tree_in_root(
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
     std.sys.in_dir(mut cmd, work_dir)
-    let out = run_cmd_capture(cmd)?
-    let end_ns = std.sys.Clock.now()
-
-    let code = exit_code_of(out.status)
-    let passed = code == 0i64
-    let snippet = if passed {
-        ""
-    } else {
-        make_failure_snippet(out.status, out.stdout, out.stderr)
+    let log = std.path.join(job_dir, "gate.log")
+    let (status, snippet) = try {
+        let status = run_gate_process(cmd, log)?
+        let snippet = if exit_code_of(status) == 0 { "" } else { make_failure_snippet(status, gate_tail(log)?) }
+        (status, snippet)
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            fail MergeError.IoFailed { detail: "gate: ${kind.message()} ($path)" }
+        },
     }
-
+    let end_ns = std.sys.Clock.now()
+    let code = exit_code_of(status)
     GateOutcome {
-        passed,
+        passed: code == 0,
         exit_code: code,
-        stdout: out.stdout,
-        stderr: out.stderr,
         failure_snippet: snippet,
         elapsed_ms: elapsed_ms_since(start_ns, end_ns),
     }

@@ -1,0 +1,166 @@
+namespace bmerge
+
+// Compare the receipt and actual landing to the tip of a linear stack.
+// Reversing the deletion stack exercises the already-merged ancestor skip.
+priv fn torture_stacks() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-stacks")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = tmp.path()
+    torture_init_repo(repo)?
+    for lane in ["s1", "s2", "s3"] {
+        let _ = torture_git(repo, ["checkout", "-b", lane.clone()])?
+        torture_write_text(repo, "shared.cfg", "$lane\n")?
+        let _ = torture_git(repo, ["commit", "-am", lane.clone()])?
+    }
+    torture_add_main_branch(repo, "parent", FileSpec { path: "x", content: "x" })?
+    let _ = torture_git(repo, ["checkout", "-b", "child", "parent"])?
+    let _ = torture_git(repo, ["rm", "x"])?
+    torture_write_text(repo, "y", "y")?
+    let _ = torture_git(repo, ["add", "y"])?
+    let _ = torture_git(repo, ["commit", "-m", "replace x"])?
+    let cases: Vec<Vec<str>> = [["s1", "s2", "s3"], ["parent", "child"], ["child", "parent"]]
+    for i in 0u64..cases.len() {
+        let base = "target-$i"
+        let _ = torture_git(repo, ["branch", base.clone(), "main"])?
+        let expected = if i == 0 { "s3" } else { "child" }
+        let tree = torture_git(repo, ["rev-parse", "${expected}^{tree}"])?.trim()
+        let gate = if i == 0 { r#"test "$(cat shared.cfg)" = s3"# } else { "test ! -e x && test -f y" }
+        let path = std.path.join(repo, "plan.json")
+        let plan = run_plan(repo, base, cases[i], gate, default_run_options(), path)?
+        torture_assert(plan.decision == "LAND_BATCH" && plan.final_tree_sha == tree, "wrong folded stack $i")?
+        let applied = run_apply(repo, path, default_apply_options())?
+        torture_assert(applied.status == "APPLIED" && !applied.git_rollback.is_empty(), applied.message)?
+        torture_assert(torture_git(repo, ["rev-parse", "${base}^{tree}"])?.trim() == tree, "untested landing $i")?
+    }
+    "same-line stack and deletion in both orders match the tested tree"
+}
+
+priv fn torture_history() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-history")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = std.path.join(tmp.path(), "source")
+    let shallow = std.path.join(tmp.path(), "shallow")
+    torture_init_repo(repo)?
+    torture_add_main_branch(repo, "topic", FileSpec { path: "feature", content: "new" })?
+    torture_write_text(repo, "fix", "keep")?
+    let _ = torture_git(repo, ["add", "fix"])?
+    let _ = torture_git(repo, ["commit", "-m", "fix"])?
+    let _ = torture_git(repo, ["clone", "--depth", "1", "--no-single-branch", "file://$repo", shallow.clone()])?
+    let _ = torture_git(shallow, ["branch", "topic", "origin/topic"])?
+    let before = torture_git(shallow, ["for-each-ref"])?
+    let path = std.path.join(tmp.path(), "plan.json")
+    let opts = default_run_options()
+    let bad = try run_plan(shallow, "main", ["origin/topic"], "true", opts, path)
+    let .Err(err) = bad else { fail MergeError.InvalidInput { detail: "shallow plan accepted" } }
+    torture_assert(err.describe().contains("origin/topic"), "missing branch in shallow error")?
+    let _ = run_plan(repo, "main", ["refs/heads/topic"], "true", opts, path)?
+    torture_assert((try run_apply(shallow, path, default_apply_options())).is_err(), "shallow apply accepted")?
+    torture_assert(torture_git(shallow, ["for-each-ref"])? == before, "shallow refs moved")?
+    let _ = torture_git(repo, ["checkout", "--orphan", "orphan"])?
+    let _ = torture_git(repo, ["commit", "-m", "unrelated"])?
+    torture_assert((try run_plan(repo, "main", ["orphan"], "true", opts, path)).is_err(), "orphan accepted")?
+    let _ = torture_git(repo, ["update-ref", "refs/remotes/origin/main", "main"])?
+    let _ = torture_git(repo, ["tag", "v1", "main"])?
+    let refs = torture_git(repo, ["for-each-ref"])?
+    for base in ["origin/main", "refs/remotes/origin/main", "v1", "refs/tags/v1"] {
+        let plan = run_plan(repo, base, ["topic"], "true", opts, path)?
+        let apply = try run_apply(repo, path, default_apply_options())
+        let .Err(e) = apply else { fail MergeError.InvalidInput { detail: "accepted $base" } }
+        torture_assert(e.describe().contains("local branch"), "wrong refusal for $base")?
+        let rollback = RollbackOptions { base_ref: base.clone(), to_ref: "topic", expected_current: plan.base_commit, dry_run: false }
+        torture_assert((try run_rollback(repo, rollback)).is_err(), "rollback accepted $base")?
+    }
+    torture_assert(torture_git(repo, ["for-each-ref"])? == refs, "remote or tag moved")?
+    "shallow and orphan histories refused, remote and tag refs unchanged"
+}
+
+priv fn torture_dependencies() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-deps")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = tmp.path()
+    torture_init_repo(repo)?
+    for name in ["producer", "middle", "leaf", "ok"] {
+        torture_add_main_branch(repo, name, FileSpec { path: name.clone(), content: name.clone() })?
+    }
+    let lanes: Vec<str> = ["leaf", "middle", "refs/heads/producer", "ok"]
+    let opts = default_run_options()
+    opts.retry_failed = 0
+    opts.depends_specs = ["leaf:refs/heads/middle,middle:producer"]
+    for jobs in [1u64, 4u64] {
+        opts.jobs = jobs
+        opts.split = jobs > 1
+        let plan = run_plan(repo, "main", lanes, "test ! -e producer", opts, "")?
+        torture_assert(plan.land_branches == ["ok"] && plan.deferred_branches.len() == 2, "unsupported consumer landed")?
+        torture_assert(plan.final_tree_sha == torture_git(repo, ["rev-parse", "ok^{tree}"])?.trim(), "stale consumer tree")?
+        let red = run_plan(repo, "main", lanes, "bmerge-missing-gate-command", opts, "")?
+        torture_assert(red.status == "BASE_RED" && red.decision == "HOLD_ALL" && red.poison_branches.is_empty(), "blamed lanes for missing gate")?
+        torture_assert(red.failure_snippet.contains("bmerge-missing-gate-command"), "missing gate detail")?
+    }
+    opts.split = false
+    torture_write_text(repo, "producer", "conflict")?
+    let _ = torture_git(repo, ["add", "producer"])?
+    let _ = torture_git(repo, ["commit", "-m", "conflicting producer"])?
+    let plan = run_plan(repo, "main", lanes, "test ! -e middle && test ! -e leaf", opts, "")?
+    torture_assert(plan.land_branches == ["ok"] && plan.ejected_conflicts.len() == 1 && plan.deferred_branches.len() == 2, "conflict kept consumers")?
+    "red base, poison and conflict propagation through two dependency edges"
+}
+
+priv fn torture_signals(bin: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { MergeError } {
+    let tmp = torture_make_temp("bmerge-signals")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = std.path.join(tmp.path(), "repo")
+    torture_init_repo(repo)?
+    torture_add_main_branch(repo, "a", FileSpec { path: "a", content: "a" })?
+    torture_add_main_branch(repo, "b", FileSpec { path: "b", content: "b" })?
+    let scratch = std.path.join(tmp.path(), "scratch")
+    torture_mkdir(scratch)?
+    // Wait for a live grandchild. For plan and bisect, interrupt the parallel wave.
+    let script = r#"
+set -eu
+export TMPDIR="$3" BLOODTOOLS_TELEMETRY=0
+export READY="$3/../ready"
+gate='sleep 15 & echo $! > "$READY.$$"; wait'
+if [ "$2" != check ]; then gate='if [ -e a ] && [ -e b ]; then exit 1; fi; '"$gate"; fi
+"$1" "$2" --base main --branches a,b --gate-cmd "$gate" > /dev/null 2>&1 &
+runner=$!
+i=0
+while :; do
+    set -- "$READY".*
+    [ -s "$1" ] && break
+    i=$((i+1))
+    if [ "$i" -ge 500 ]; then echo "gate never started"; exit 1; fi
+    sleep 0.01
+done
+kill -"$SIGNAL" "$runner"
+rc=0
+wait "$runner" || rc=$?
+[ "$rc" = "$EXPECTED" ] || { echo "unexpected exit $rc"; exit 1; }
+for marker in "$READY".*; do
+    read -r pid < "$marker"
+    i=0
+    while kill -0 "$pid" 2>/dev/null; do
+        i=$((i+1))
+        if [ "$i" -ge 100 ]; then echo "gate survived"; exit 1; fi
+        sleep 0.01
+    done
+    rm "$marker"
+done
+"#
+    for mode in ["check", "bisect", "plan"] {
+        let cmd = std.sys.command("env")
+        let sig = if mode == "plan" { "TERM" } else { "INT" }
+        let code = if sig == "TERM" { "143" } else { "130" }
+        for arg in ["SIGNAL=$sig", "EXPECTED=$code", "/bin/sh", "-c", script.clone(), "signals", bin.clone(), mode.clone(), scratch.clone()] {
+            std.sys.arg(mut cmd, arg)
+        }
+        std.sys.in_dir(mut cmd, repo)
+        cmd.timeout_ns = 20_000_000_000u64
+        let out = torture_run_cmd(cmd)?
+        torture_assert(torture_exit_code(out.status) == 0, "$mode $sig: ${out.stdout} ${out.stderr}")?
+        let entries = try { std.sys.Fs.list(scratch)? } catch {
+            std.sys.IoError { kind, .. } => { fail MergeError.IoFailed { detail: kind.message() } },
+        }
+        torture_assert(entries.is_empty(), "leaked $mode checkout")?
+    }
+    "SIGINT and SIGTERM reaped gate groups and removed checkouts"
+}

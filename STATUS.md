@@ -1,8 +1,8 @@
 # bmerge Status
 
-- **Version:** `1.5.0`
+- **Version:** `1.5.1`
 - **Toolchain:** Blood `0.0.26`
-- **Status:** **Slice 2 + Adversarial Torture & Concurrency Stress Pass complete** — Safe Atomic Batch Landing (`bmerge apply`), Transactional CAS Base/Rollback Ref Updates, Rollback (`bmerge rollback`), `BMERGE_OFF=1` Opt-Out, and `bmerge torture-check [--all] [--json]` (`9/9 PASS`) verified and built (`./bmerge`)
+- **Status:** **Slice 2 + Adversarial Torture & Concurrency Stress Pass complete** — Safe Atomic Batch Landing (`bmerge apply`), Transactional CAS Base/Rollback Ref Updates, Rollback (`bmerge rollback`), `BMERGE_OFF=1` Opt-Out, and `bmerge torture-check [--all] [--json]` (`13/13 PASS`) verified and built (`./bmerge`)
 
 ## Milestones
 
@@ -12,15 +12,17 @@
 | **Slice 0:** `bmerge check` & `bmerge bisect` (read-only `git merge-tree` batch fold + `O(log N)` poison & pairwise interaction isolator) | Done | `fold.blood`, `bisect.blood`, `main.blood`, `merge_tests.blood` (`blood check`, `blood lint`, `blood test`, release build all green) |
 | **Slice 1:** Parallel speculative bisect (`--jobs N` via `PoolTasks`) + `bdiff-live` producer-before-consumer ordering (`order.blood`) + atomic train receipt (`bmerge plan`) | Done | `order.blood`, `plan.blood`, thread-safe `Mutex` cache + concurrent bisect halves, `17/17` tests passing, `0` lint findings |
 | **Slice 2:** Safe merge-train conductor integration (`bmerge apply` & `bmerge rollback`) behind `BMERGE_OFF=1` | Done | `apply.blood`, `apply_tests.blood`, receipt integrity & `branch_shas` check, kernel-atomic CAS `git update-ref`, rollback ref, `25/25` tests passing, `0` lint findings |
-| **Adversarial Torture & Concurrency Pass:** `bmerge torture-check [--all] [--json]` | Done | `torture.blood`, `torture_tests.blood`, `40/40` tests passing, `0` lint findings, `9/9 PASS` release CLI torture suite, 4 real concurrency/cleanup/tamper bugs fixed |
+| **Adversarial Torture & Concurrency Pass:** `bmerge torture-check [--all] [--json]` | Done | `torture.blood`, `torture_audit.blood`, `torture_tests.blood`, `56/56` tests passing, `0` lint findings, `13/13 PASS` release CLI torture suite, 4 real concurrency/cleanup/tamper bugs fixed |
 
 ## Adversarial Torture & Concurrency Stress Pass (`./bmerge torture-check --all`)
 
 - `blood check`: **pass** (`ok: check`)
 - `blood lint`: **pass** (`0` lint findings)
-- `blood test`: **pass** (`46/46` tests passing)
+- `blood test`: **pass** (`56/56` tests passing)
 - `blood build --release -o ./bmerge`: **pass**
-- `./bmerge torture-check --all`: **9/9 PASS**
+- `./bmerge torture-check --all`: **13/13 PASS**
+
+Version 1.5.1 verifies stacked edits and deletions against the landed tree, rejects missing history and nonlocal destinations, and pins parallel probes to recorded commits. Red batches test the base. Explicit dependency failures defer consumers. Split mode batches 200 pairs per call. Gates stream logs to disk and stop their process groups on interruption. The CLI checks dry runs, quotes recovery commands and emits compact JSON errors.
 
 Current coverage includes rejection of dirty and unsynchronized checkouts, clean checkout updates, author and committer overrides, and one-shot gate recovery. See [the CLI guide](README.md#landing-a-train) for the new defaults.
 
@@ -40,9 +42,9 @@ Current coverage includes rejection of dirty and unsynchronized checkouts, clean
 1. **Non-atomic `--rollback-ref` leak under concurrent CAS races (`apply.blood`):** Losing concurrent `bmerge apply` processes previously wrote `--rollback-ref` before the CAS `git update-ref` on `--base` failed. Fixed by executing both `--base` (CAS) and `--rollback-ref` inside a single atomic `git update-ref --stdin -z` transaction.
 2. **Transient `.lock` contention failure in concurrent CAS updates (`apply.blood`):** Added bounded retry/backoff on transient git ref `.lock` contention inside `cas_update_ref` so simultaneous racers cleanly observe the winning commit and return `REFUSED_BASE_MOVED` instead of hard-failing.
 3. **Temp directory leak on hostile gates creating `chmod 000`/`555` dirs or `$TMPDIR` debris (`fold.blood`, `bisect.blood`):** Sandboxed each gate's `TMPDIR` inside `job_dir/tmp` and added `remove_dir_force` (`chmod -R u+rwx` fallback before `remove_tree`) via `defer`, eliminating all leaked temp directories; also bounded `make_failure_snippet` input slicing to O(1) memory on multi-megabyte noisy stderr.
-4. **Empty `final_tree_sha` & `--dry-run` tree-tamper bypass (`apply.blood`):** `read_and_validate_receipt` now rejects empty `final_tree_sha`, and `run_apply` speculatively folds and verifies `final_tree_sha` before `--dry-run` returns or any merge commits/refs are created.
+4. **Empty `final_tree_sha` & `--dry-run` tree-tamper bypass (`apply.blood`):** `read_and_validate_receipt` now rejects empty `final_tree_sha`, and `run_apply` speculatively folds and verifies `final_tree_sha` before `--dry-run` returns or any landing refs move.
 
-## Slice 2 Verification Summary
+## Historical Slice 2 Verification Summary
 
 - `blood check`: **pass** (`ok: check`)
 - `blood lint`: **pass** (`0` lint findings)
@@ -52,7 +54,7 @@ Current coverage includes rejection of dirty and unsynchronized checkouts, clean
   - CAS protection (`REFUSED_BASE_MOVED`): advancing `main` after `bmerge plan` refuses cleanly with zero ref changes and emits a `refold_hint` (honoring custom `--refold-cmd`)
   - Stale branch protection (`REFUSED_STALE_BRANCH`): pushing a late unverified commit to any land branch after `bmerge plan` refuses cleanly with exact `stale_branches` attribution and zero ref changes
   - `bmerge rollback --sync-worktree` atomically restores `main` to `old_base_sha` via CAS `git update-ref` (and refuses cleanly with `REFUSED_BASE_MOVED` if `--expected-current` does not match)
-  - `--dry-run` and `BMERGE_OFF=1` exit cleanly (`0`) with zero ref changes and valid `bmerge.apply_receipt.v1` JSON (`status`, `old_base_sha`, `new_base_sha`, `rollback_sha`, `landed_branches`, `elapsed_ms`)
+  - Successful `--dry-run` and `BMERGE_OFF=1` exit cleanly (`0`) with zero ref changes and valid `bmerge.apply_receipt.v1` JSON (`status`, `old_base_sha`, `new_base_sha`, `rollback_sha`, `landed_branches`, `elapsed_ms`)
   - Invalid receipts (`HOLD_ALL` decision, wrong `schema_version`, empty `land_branches`, missing `branch_shas`) are rejected before touching any refs
 - `blood build --release -o ./bmerge`: **pass**
 

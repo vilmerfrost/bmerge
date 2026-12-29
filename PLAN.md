@@ -18,16 +18,16 @@
 **Goal:** Build `bmerge check` and `bmerge bisect` in Blood `0.0.23` that speculatively folds N candidate branches onto a base commit in milliseconds, ejects text-conflicting branches up front, executes a caller-supplied `--gate-cmd` on the combined tree, and on failure runs automatic `O(log N)` bisect to separate all clean branches from single poison branches OR pairwise interaction conflicts.
 
 ### 0.1 Speculative Tree Folder (`fold.blood`)
-- Implement iterative read-only `git merge-tree --write-tree --merge-base=<base> <acc> <branch>` folding for an ordered list of candidate branches `[b1, b2, ..., bN]`.
+- Implement iterative read-only `git merge-tree --write-tree <acc> <recorded-commit>` folding for an ordered list of candidate branches `[b1, b2, ..., bN]`.
 - For each branch:
-  - If merge-tree succeeds -> advance speculative tree SHA and include branch in the conflict-free batch.
+  - If merge-tree succeeds -> advance with a two-parent commit. Stop on missing history.
   - If merge-tree reports conflicts -> extract exact conflicting file paths, record `TEXT_CONFLICT(branch, files)`, eject it cleanly, and keep folding the remaining branches!
 - Materialize any folded tree SHA into an isolated disposable temp directory (`git archive` or `git worktree add --detach` / `read-tree` in temp dir, cleaned up via `defer`) to run `--gate-cmd`.
 
 ### 0.2 Automatic `O(log N)` Bisect & Pairwise Interaction Detector (`bisect.blood`)
 - Run `--gate-cmd` once on the full conflict-free batch `[b1..bN]`:
   - **Green:** return `BATCH_GREEN` with all N branches approved in 1 gate run!
-  - **Red:** recursively bisect (`left = [b1..mid]`, `right = [mid+1..bN]`):
+  - **Red:** probe the base and first subsets. Return `BASE_RED` without blame if all fail. Otherwise recursively bisect (`left = [b1..mid]`, `right = [mid+1..bN]`):
     - If one half passes and one half fails, keep the passing half as `CLEAN` and bisect only the failing half until every single poison branch is isolated (`SINGLE_POISON(b, failure_snippet)`).
     - If **both** halves pass individually while their union fails -> run focused cross-bisect to pinpoint the minimal conflicting pair `PAIRWISE_INTERACTION(b_left, b_right, failure_snippet)`!
     - Always finish by verifying the final surviving `CLEAN` set together passes `--gate-cmd` (zero unverified survivors!).
@@ -37,7 +37,7 @@
 - Build real temporary multi-branch git repo integration tests proving:
   1. **8-branch happy path:** 8 clean branches land in **1 gate run** (8x fewer gates than serial!).
   2. **1 text-conflict branch + 5 clean branches:** conflict branch ejected in milliseconds before running the gate; 5 clean branches pass in 1 gate run.
-  3. **1 poison branch hidden among 8 branches:** isolated in `O(log N)` steps (far fewer than 8 serial runs!), 7 clean branches verified green together!
+  3. **1 poison branch hidden among 8 branches:** isolated in `O(log N)` steps (including the base probe), 7 clean branches verified green together!
   4. **Pairwise semantic interaction (`A` passes alone, `B` passes alone, `A + B` fails together):** detected as `PAIRWISE_INTERACTION(A, B)` with zero misblame!
   5. **2 poison branches among 8:** both isolated cleanly, remaining 6 verified green!
   6. **Zero mutation invariant:** `main` HEAD, all branch refs, and working tree are byte-identical before and after `bmerge bisect`.

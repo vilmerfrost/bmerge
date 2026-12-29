@@ -123,8 +123,8 @@ test "one_poison_branch_among_eight_isolated_in_log_n_steps" {
 
         let report = run_bisect(repo, "main", branches, standard_gate_cmd(), default_run_options())?
         assert(report.status == "BISECT_COMPLETE")
-        // Full batch (1) + 3 binary-search probes + 1 solo check + 1 final verification = 6 (< 8 serial runs!)
-        assert(report.gate_runs_executed - report.retries_used <= 6u64)
+        // Full batch, base, three prefix probes, solo check and survivor verification.
+        assert(report.gate_runs_executed - report.retries_used <= 7u64)
         assert(report.retries_used > 0 && report.flaky_recovered == 0)
         assert(report.ejected_conflicts.is_empty())
         assert(report.interactions.is_empty())
@@ -159,7 +159,7 @@ test "pairwise_semantic_interaction_detected_without_misblame" {
         let pair_only: Vec<str> = ["branch-a", "branch-b"]
         let min_report = run_bisect(repo, "main", pair_only, standard_gate_cmd(), default_run_options())?
         assert(min_report.status == "BISECT_COMPLETE")
-        assert(min_report.gate_runs_executed == 4u64)
+        assert(min_report.gate_runs_executed == 5u64)
         assert(min_report.retries_used == 1u64)
         assert(min_report.poison_branches.is_empty())
         assert(min_report.clean_branches.is_empty())
@@ -743,4 +743,57 @@ test "cli_arg_parsing_supports_plan_jobs_bdiff_depends_and_receipt" {
         "--jobs", "0",
     ])
     assert(bad_jobs.is_err())
+}
+
+test "red base with a repairing subset remains landable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-repair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        add_branch_file(repo, "main", "fix", "fixed", "ok")?
+        add_branch_file(repo, "main", "broken", "bad", "bad")?
+        let opts = default_run_options()
+        opts.retry_failed = 0
+        for jobs in [1u64, 4u64] {
+            opts.jobs = jobs
+            let plan = run_plan(repo, "main", ["broken", "fix"], "test -e fixed && test ! -e bad", opts, "")?
+            assert plan.status == "BISECT_COMPLETE" && plan.land_branches == ["fix"]
+            let red = run_plan(repo, "main", ["broken"], "echo base-broken >&2; exit 1", opts, "")?
+            assert red.status == "BASE_RED" && red.gate_runs_executed == 2 && red.failure_snippet == "base-broken"
+            assert red.poison_branches.is_empty() && red.interactions.is_empty()
+        }
+    }
+}
+
+test "parallel bisect uses the recorded tip even if a lane moves in the first gate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        add_branch_file(repo, "main", "good", "good", "ok")?
+        add_branch_file(repo, "main", "bad", "bad", "bad")?
+        let sha = test_git(repo, ["rev-parse", "good"])?.trim()
+        let opts = default_run_options()
+        opts.jobs = 4
+        opts.retry_failed = 0
+        let gate = "if test -f good && test -f bad; then git -C ${shell_arg(repo)} update-ref refs/heads/good refs/heads/bad; fi; test ! -e bad"
+        let path = std.path.join(repo, "plan.json")
+        let plan = run_plan(repo, "main", ["good", "bad"], gate, opts, path)?
+        assert plan.land_branches == ["good"] && plan.branch_shas[0].commit_sha == sha
+        assert plan.poison_branches.len() == 1 && plan.poison_branches[0].branch == "bad"
+        assert test_git(repo, ["rev-parse", "good"])?.trim() != sha
+        let stale = run_apply(repo, path, default_apply_options())?
+        assert !stale.stale_branches.is_empty()
+    }
+}
+
+test "snippets retain complete final lines and a bounded UTF-8 suffix" {
+    let tail = ""
+    for _ in 0u64..600u64 { tail.push("λ") }
+    let status = std.sys.Exit.Code { code: 1u8 }
+    assert make_failure_snippet(status, "$tail\nFAILED last\n") == "FAILED last"
+    let snippet = make_failure_snippet(status, "${tail}x")
+    assert snippet.len() <= 480 && snippet.ends_with("λx")
 }

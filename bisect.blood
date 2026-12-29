@@ -35,6 +35,7 @@ pub fn default_run_options() -> RunOptions {
 
 @derive(Eq, Show, std.Json)
 pub struct BatchReport {
+    pub deferred_branches: Vec<DeferredBranch> = [],
     pub mode: str,
     pub status: str,
     pub base: str,
@@ -74,6 +75,7 @@ priv struct CacheState {
 }
 
 priv struct BisectConfig {
+    pub dependencies: Vec<DepEdge>,
     pub ctx: RepoContext,
     pub gate_cmd: str,
     pub order_index: Map<str, u64>,
@@ -81,15 +83,12 @@ priv struct BisectConfig {
 }
 
 priv struct BisectLoopOutcome {
+    pub deferred: Vec<DeferredBranch> = [],
+    pub base_failure: str = "",
     pub final_tree_sha: str,
     pub clean_branches: Vec<str>,
     pub poison_branches: Vec<PoisonBranch>,
     pub interactions: Vec<PairwiseInteraction>,
-}
-
-priv struct MergeBaseEntry {
-    pub branch: str,
-    pub merge_base: str,
 }
 
 priv struct PendingTask {
@@ -276,13 +275,6 @@ priv fn eval_subset(
     raw_subset: Vec<str>,
 ) -> CachedEval needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
     let subset = canonical_subset(cfg.order_index, raw_subset)
-    if subset.is_empty() {
-        return CachedEval {
-            passed: true,
-            tree_sha: cfg.ctx.base_tree.clone(),
-            failure_snippet: "",
-        }
-    }
     let key = subset_key(subset)
     let hit_opt: Option<CachedEval> = std.sync.Mutex.with(cache) { mut state =>
         if state.entries.get_view(key) is .Some(hit) {
@@ -332,16 +324,16 @@ priv fn WorkerRepoMeta.clone_meta(m: WorkerRepoMeta) -> WorkerRepoMeta {
 
 priv fn worker_eval_loop(
     meta: WorkerRepoMeta,
-    merge_base_entries: [MergeBaseEntry],
+    commit_entries: [BranchRefState],
     cache: std.sync.Mutex<CacheState>,
     pending_view: [PendingTask],
     next_slot: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MergeError } {
-    let mb_map = Map.new<str, str>()
-    for i in 0u64..merge_base_entries.len {
-        mb_map.insert(
-            merge_base_entries[i].branch.clone(),
-            merge_base_entries[i].merge_base.clone(),
+    let commits = Map.new<str, str>()
+    for i in 0u64..commit_entries.len {
+        commits.insert(
+            commit_entries[i].branch.clone(),
+            commit_entries[i].commit_sha.clone(),
         )
     }
     let worker_ctx = RepoContext {
@@ -350,8 +342,7 @@ priv fn worker_eval_loop(
         base_ref: meta.base_ref.clone(),
         base_commit: meta.base_commit.clone(),
         base_tree: meta.base_tree.clone(),
-        merge_bases: mb_map,
-        branch_commits: Map.new<str, str>(),
+        branch_commits: commits,
     }
 
     let total = pending_view.len
@@ -389,9 +380,6 @@ priv fn eval_subsets_parallel(
     let scheduled = Set.new<str>()
     std.sync.Mutex.with(cache) { mut state =>
         for i in 0u64..canon_subsets.len() {
-            if canon_subsets[i].is_empty() {
-                continue
-            }
             let k = keys[i]
             if !state.entries.contains(k) && !scheduled.contains(k) {
                 scheduled.insert(k.clone())
@@ -428,14 +416,14 @@ priv fn eval_subsets_parallel(
             let workers = std.num.min(cfg.jobs, pending.len())
             let next_slot = std.sync.Atomic.new(0u64)
             let pending_view = pending.view_of()
-            let mb_list: Vec<MergeBaseEntry> = []
-            cfg.ctx.merge_bases.for_each { k, v =>
-                mb_list.push(MergeBaseEntry {
+            let commit_list: Vec<BranchRefState> = []
+            cfg.ctx.branch_commits.for_each { k, v =>
+                commit_list.push(BranchRefState {
                     branch: k.clone(),
-                    merge_base: v.clone(),
+                    commit_sha: v.clone(),
                 })
             }
-            let mb_view = mb_list.view_of()
+            let commit_view = commit_list.view_of()
             let shared_meta = WorkerRepoMeta {
                 repo_path: cfg.ctx.repo_path.clone(),
                 git_dir: cfg.ctx.git_dir.clone(),
@@ -452,7 +440,7 @@ priv fn eval_subsets_parallel(
                     let t = fork {
                         worker_eval_loop(
                             WorkerRepoMeta.clone_meta(shared_meta),
-                            mb_view,
+                            commit_view,
                             cache,
                             pending_view,
                             next_slot,
@@ -482,13 +470,7 @@ priv fn eval_subsets_parallel(
     let results: Vec<CachedEval> = []
     std.sync.Mutex.with(cache) { mut state =>
         for i in 0u64..canon_subsets.len() {
-            if canon_subsets[i].is_empty() {
-                results.push(CachedEval {
-                    passed: true,
-                    tree_sha: cfg.ctx.base_tree.clone(),
-                    failure_snippet: "",
-                })
-            } else if state.entries.get_view(keys[i]) is .Some(hit) {
+            if state.entries.get_view(keys[i]) is .Some(hit) {
                 results.push(clone_cached_eval(hit))
             } else {
                 results.push(CachedEval {
@@ -635,13 +617,57 @@ pub fn prepare_ordered_branches(
             edges.push(move e)
         }
     }
-    for spec in opts.depends_specs {
-        let dep_edges = parse_depends_spec(spec)?
-        for e in move dep_edges {
+    for e in move explicit_dependencies(unique, opts.depends_specs)? { edges.push(move e) }
+    order_branches(unique, edges)
+}
+
+priv fn explicit_dependencies(branches: Vec<str>, specs: Vec<str>) -> Vec<DepEdge> fails { MergeError } {
+    let names = Set.new<str>()
+    for b in branches { let _ = names.insert(strip_heads_prefix(b)) }
+    let edges: Vec<DepEdge> = []
+    for spec in specs {
+        let parsed = parse_depends_spec(spec)?
+        if parsed.is_empty() { fail MergeError.InvalidInput { detail: "empty --depends" } }
+        for e in move parsed {
+            for name in [e.consumer.clone(), e.producer.clone()] {
+                if !names.contains(name) { fail MergeError.InvalidInput { detail: "unknown --depends branch '$name'" } }
+            }
             edges.push(move e)
         }
     }
-    order_branches(unique, edges)
+    edges
+}
+
+// Use the same transitive closure for cohort deferral, conflicts and poison.
+priv fn keep_supported(all: Vec<str>, candidates: Vec<str>, deps: Vec<DepEdge>, mut deferred: Vec<DeferredBranch>) -> Vec<str> {
+    if deps.is_empty() || all.len() == candidates.len() { return candidates.clone() }
+    let indices: Vec<u64> = []
+    let batch: Vec<u64> = []
+    for i in 0u64..all.len() {
+        indices.push(i)
+        if candidates.contains(all[i]) { batch.push(i) }
+    }
+    let blocked = defer_consumers(all, indices, deps, mut batch)
+    let kept: Vec<str> = []
+    for b in candidates {
+        if blocked.get_view(strip_heads_prefix(b)) is .Some(parent) {
+            deferred.push(DeferredBranch { branch: b.clone(), conflicts_with: [], reason: "depends on ejected branch $parent" })
+        } else { kept.push(b.clone()) }
+    }
+    kept
+}
+
+priv fn initial_batch(ctx: RepoContext, ordered: Vec<str>, deps: Vec<DepEdge>, mut deferred: Vec<DeferredBranch>) -> FoldResult needs { std.sys.Process, std.sys.Clock } fails { MergeError } {
+    let folded = fold_branches(ctx, ordered)?
+    loop {
+        let kept = keep_supported(ordered, folded.included_branches, deps, mut deferred)
+        if kept.len() == folded.included_branches.len() { return folded }
+        let next = fold_branches(ctx, kept)?
+        folded.fold_ms += next.fold_ms
+        folded.tree_sha = next.tree_sha
+        folded.included_branches = next.included_branches
+        for conflict in move next.ejected_conflicts { folded.ejected_conflicts.push(move conflict) }
+    }
 }
 
 priv fn resolve_transition_failure(
@@ -760,12 +786,41 @@ priv fn bisect_loop(
     cache: std.sync.Mutex<CacheState>,
     initial_working: Vec<str>,
 ) -> BisectLoopOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { MergeError } {
+    // Include the real base in the first wave only after a red full gate.
+    // Reuse the partition results below. A green subset may repair a red base.
+    let ways = if cfg.jobs >= 4 && initial_working.len() >= 4 { cfg.jobs } else { 2u64 }
+    // Serial search already probes the left prefix. Only probe its complement
+    // when the base is red and no repairing lane has been seen.
+    let mid = initial_working.len() / 2
+    let wave: Vec<Vec<str>> = if cfg.jobs == 1 {
+        [slice_branches(initial_working, 0, mid)]
+    } else { split_balanced(initial_working, ways) }
+    wave.push([])
+    let probes = eval_subsets_parallel(cfg, cache, wave)?
+    let base = probes[probes.len() - 1]
+    let repaired = false
+    for i in 0u64..probes.len() - 1 {
+        if probes[i].passed { repaired = true }
+    }
+    if !base.passed && !repaired && cfg.jobs == 1 && mid > 0 {
+        repaired = eval_subset(cfg, cache, slice_branches(initial_working, mid, initial_working.len()))?.passed
+    }
+    if !base.passed && !repaired {
+        return BisectLoopOutcome {
+            base_failure: base.failure_snippet.clone(), final_tree_sha: cfg.ctx.base_tree.clone(),
+            clean_branches: [], poison_branches: [], interactions: [],
+        }
+    }
+
+    let deferred: Vec<DeferredBranch> = []
     let working = initial_working.clone()
     let poisons: Vec<PoisonBranch> = []
     let interactions: Vec<PairwiseInteraction> = []
     let final_tree = cfg.ctx.base_tree.clone()
 
     while !working.is_empty() {
+        working = keep_supported(initial_working, working, cfg.dependencies, mut deferred)
+        if working.is_empty() { break }
         let whole_eval = eval_subset(cfg, cache, working)?
         if whole_eval.passed {
             final_tree = whole_eval.tree_sha
@@ -937,6 +992,7 @@ priv fn bisect_loop(
     }
 
     BisectLoopOutcome {
+        deferred,
         final_tree_sha: final_tree,
         clean_branches: working,
         poison_branches: poisons,
@@ -959,7 +1015,9 @@ pub fn run_check(
     let total_branches = ordered.len()
 
     let ctx = open_repo(repo_path, base_ref, ordered)?
-    let initial_fold = fold_branches(ctx, ordered)?
+    let dependencies = explicit_dependencies(ordered, opts.depends_specs)?
+    let deferred: Vec<DeferredBranch> = []
+    let initial_fold = initial_batch(ctx, ordered, dependencies, mut deferred)?
     let conflict_free = initial_fold.included_branches
     let conflict_free_count = conflict_free.len()
 
@@ -981,6 +1039,7 @@ pub fn run_check(
             ordering_reasons: ordering.ordering_reasons,
             ordering_cycles: ordering.ordering_cycles,
             clean_branches: [],
+            deferred_branches: deferred,
             ejected_conflicts: initial_fold.ejected_conflicts,
             poison_branches: [],
             interactions: [],
@@ -1008,6 +1067,7 @@ pub fn run_check(
             ordering_reasons: ordering.ordering_reasons,
             ordering_cycles: ordering.ordering_cycles,
             clean_branches: conflict_free,
+            deferred_branches: deferred,
             ejected_conflicts: initial_fold.ejected_conflicts,
             poison_branches: [],
             interactions: [],
@@ -1030,6 +1090,7 @@ pub fn run_check(
             ordering_reasons: ordering.ordering_reasons,
             ordering_cycles: ordering.ordering_cycles,
             clean_branches: [],
+            deferred_branches: deferred,
             ejected_conflicts: initial_fold.ejected_conflicts,
             poison_branches: [],
             interactions: [],
@@ -1065,7 +1126,9 @@ pub fn run_bisect_detailed(
         branch_commits_copy.insert(k.clone(), v.clone())
     }
 
-    let initial_fold = fold_branches(ctx, ordered)?
+    let dependencies = explicit_dependencies(ordered, opts.depends_specs)?
+    let deferred: Vec<DeferredBranch> = []
+    let initial_fold = initial_batch(ctx, ordered, dependencies, mut deferred)?
     let conflict_free = initial_fold.included_branches
     let conflict_free_count = conflict_free.len()
 
@@ -1088,6 +1151,7 @@ pub fn run_bisect_detailed(
                 ordering_reasons: ordering.ordering_reasons,
                 ordering_cycles: ordering.ordering_cycles,
                 clean_branches: [],
+                deferred_branches: deferred,
                 ejected_conflicts: initial_fold.ejected_conflicts,
                 poison_branches: [],
                 interactions: [],
@@ -1126,6 +1190,7 @@ pub fn run_bisect_detailed(
                 ordering_reasons: ordering.ordering_reasons,
                 ordering_cycles: ordering.ordering_cycles,
                 clean_branches: conflict_free,
+                deferred_branches: deferred,
                 ejected_conflicts: initial_fold.ejected_conflicts,
                 poison_branches: [],
                 interactions: [],
@@ -1156,6 +1221,7 @@ pub fn run_bisect_detailed(
 
     let base_commit_copy = ctx.base_commit.clone()
     let cfg = BisectConfig {
+        dependencies,
         ctx,
         gate_cmd: gate_cmd.clone(),
         order_index,
@@ -1165,12 +1231,13 @@ pub fn run_bisect_detailed(
     let loop_res = try bisect_loop(cfg, cache_mutex, conflict_free)
     let final_cache = std.sync.Mutex.into_inner(move cache_mutex)
     let outcome = loop_res?
+    for d in move outcome.deferred { deferred.push(move d) }
 
     let end_ns = std.sys.Clock.now()
     BisectExecution {
         report: BatchReport {
             mode: "bisect",
-            status: "BISECT_COMPLETE",
+            status: if outcome.base_failure.is_empty() { "BISECT_COMPLETE" } else { "BASE_RED" },
             base: base_ref.clone(),
             base_commit: base_commit_copy,
             final_tree_sha: outcome.final_tree_sha,
@@ -1186,10 +1253,11 @@ pub fn run_bisect_detailed(
             ordering_reasons: ordering.ordering_reasons,
             ordering_cycles: ordering.ordering_cycles,
             clean_branches: outcome.clean_branches,
+            deferred_branches: deferred,
             ejected_conflicts: initial_fold.ejected_conflicts,
             poison_branches: outcome.poison_branches,
             interactions: outcome.interactions,
-            failure_snippet: "",
+            failure_snippet: outcome.base_failure,
         },
         original_branches,
         branch_commits: branch_commits_copy,
@@ -1210,12 +1278,7 @@ pub fn run_bisect(
 }
 
 pub fn format_json(report: BatchReport) -> str {
-    let compact = std.json.encode<BatchReport>(report)
-    try {
-        std.json.format_pretty(compact)?
-    } catch {
-        std.json.Bad { .. } => compact,
-    }
+    std.json.encode<BatchReport>(report)
 }
 
 pub fn format_human(report: BatchReport) -> str {
@@ -1229,6 +1292,7 @@ pub fn format_human(report: BatchReport) -> str {
     out.push("  retries_used: ${report.retries_used}, flaky_recovered: ${report.flaky_recovered}\n")
     out.push("  timing: fold ${report.fold_ms} ms, total ${report.total_ms} ms\n")
 
+    for d in report.deferred_branches { out.push("  defer ${d.branch} (${d.reason})\n") }
     if !report.ordering_reasons.is_empty() || !report.ordering_cycles.is_empty() {
         let ord_joined = std.text.join(report.reordered_branches, ", ")
         out.push("  ORDER: $ord_joined\n")

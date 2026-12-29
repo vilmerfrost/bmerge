@@ -1,7 +1,7 @@
 namespace bmerge
 
 pub fn version() -> str {
-    "1.5.0"
+    "1.5.1"
 }
 
 @derive(Copy, Eq, Show)
@@ -60,7 +60,7 @@ Run from a clean checkout with local branches main and topic, and remote origin.
   bmerge verify-remote --base main --expected-sha "$before"
   bmerge apply --receipt "$receipt" --sync-worktree
   landed=$(git rev-parse main)
-  bmerge rollback --base main --to "$before" --expected-current "$landed" --dry-run
+  bmerge rollback --base main --to "$before" --expected-current "$landed" --sync-worktree --dry-run
 )
 Remove --dry-run only to undo the landing.
 
@@ -74,6 +74,12 @@ apply     --receipt PATH [--base REF] [--sync-worktree] [--dry-run] [--branch-me
           [--rollback-ref refs/bmerge/rollback/ID] [--refold-cmd CMD]
 rollback  --to SHA --expected-current SHA [--base main] [--sync-worktree] [--dry-run]
 torture-check [--all]
+
+Value options accept --flag=value. --depends B:A requires both names in --branches.
+Apply and rollback require a local branch. Dry runs check the checkout too.
+A red base with no passing first-wave subset gives BASE_RED and HOLD_ALL in plan.
+Receipts include the gate command. Keep secrets in the environment.
+--json emits one compact object, including errors on exit 2.
 "#
 }
 
@@ -133,6 +139,23 @@ priv fn empty_cli_args(mode: CliMode) -> CliArgs {
         preserve_pr_heads: true,
         all: false,
         json: false,
+    }
+}
+
+priv fn flag_applies(mode: CliMode, flag: str) -> bool {
+    match flag {
+        "--repo" | "--base" => mode != .TortureCheck,
+        "--branches" | "--gate-cmd" | "--depends" | "--bdiff-json" => mode == .Plan || mode == .Bisect || mode == .Check,
+        "--jobs" | "--retry-failed" => mode == .Plan || mode == .Bisect,
+        "--receipt" | "--branch-meta" => mode == .Plan || mode == .Apply,
+        "--overlap-strategy" => mode == .Plan,
+        "--remote" | "--expected-sha" => mode == .VerifyRemote,
+        "--sync-worktree" | "--dry-run" => mode == .Apply || mode == .Rollback,
+        "--author-name" | "--author-email" | "--rollback-ref" | "--refold-cmd"
+        | "--preserve-pr-heads" | "--merge-commit" => mode == .Apply,
+        "--to" | "--expected-current" => mode == .Rollback,
+        "--all" => mode == .TortureCheck,
+        _ => true,
     }
 }
 
@@ -201,26 +224,29 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     while i < args.len() {
         let arg = args[i]
         let flag = if arg == "-j" { "--jobs" } else if arg.contains("=") { arg.split("=")[0].clone() } else { arg.clone() }
+        if !flag_applies(mode, flag) {
+            fail MergeError.InvalidInput { detail: "$flag does not apply to $first" }
+        }
         if flag != "--depends" && flag != "--branches" && !seen.insert(flag.clone()) {
             fail MergeError.InvalidInput { detail: "repeated option $flag" }
         }
         if arg == "${flag}=" { fail MergeError.InvalidInput { detail: "missing value for $flag" } }
         if arg == "-h" || arg == "--help" {
             return empty_cli_args(.Help)
-        } else if mode == .Plan && arg == "--overlap-strategy" {
-            if take_flag_value(args, i, arg)? != "split" {
-                fail MergeError.InvalidInput { detail: "expected --overlap-strategy split" }
-            }
-            split = true
-            i += 2
-        } else if (mode == .Plan || mode == .Apply) && arg == "--branch-meta" {
-            meta_path = take_flag_value(args, i, arg)?
-            if meta_path.is_empty() { fail MergeError.InvalidInput { detail: "empty --branch-meta" } }
-            i += 2
-        } else if mode == .VerifyRemote && (arg == "--remote" || arg == "--expected-sha") {
-            let value = take_flag_value(args, i, arg)?
-            if arg == "--remote" { remote = value } else { expected_sha = value }
-            i += 2
+        } else if flag == "--overlap-strategy" || flag == "--branch-meta" || flag == "--remote" || flag == "--expected-sha" {
+            let value = if arg == flag {
+                let v = take_flag_value(args, i, flag)?
+                i += 1
+                v
+            } else { arg[flag.len() + 1..arg.len()].clone() }
+            if value.trim().is_empty() { fail MergeError.InvalidInput { detail: "missing value for $flag" } }
+            if flag == "--overlap-strategy" {
+                if value != "split" { fail MergeError.InvalidInput { detail: "expected --overlap-strategy split" } }
+                split = true
+            } else if flag == "--branch-meta" { meta_path = value }
+            else if flag == "--remote" { remote = value }
+            else { expected_sha = value }
+            i += 1
         } else if arg == "--json" {
             json = true
             i = i + 1u64
@@ -435,14 +461,37 @@ priv fn apply_exit_code(status: str) -> u8 {
     }
 }
 
+@derive(std.Json)
+priv struct CliError {
+    pub status: str,
+    pub kind: str,
+    pub detail: str,
+    pub hint: str,
+}
+
+priv fn cli_error(args: Vec<str>, err: MergeError) -> u8 needs { std.sys.Stdio } {
+    let sub = telemetry_cmd(args)
+    let hint = if sub.is_empty() { "Try bmerge --help" } else { "Try bmerge $sub --help" }
+    if args.contains("--json") {
+        let kind = match err {
+            .GitFailed { .. } => "GitFailed",
+            .InvalidRef { .. } => "InvalidRef",
+            .IoFailed { .. } => "IoFailed",
+            .InvalidInput { .. } => "InvalidInput",
+        }
+        let error = CliError { status: "ERROR", kind, detail: err.describe(), hint }
+        write_stdout("${std.json.encode(error)}\n")
+    } else {
+        std.sys.Stdio.eprintln("bmerge error: ${err.describe()}\n$hint")
+    }
+    2u8
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let parsed = try {
         parse_cli_args(args)?
     } catch {
-        err => {
-            std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-            return 2u8
-        },
+        err => { return cli_error(args, err) },
     }
 
     let opts = default_run_options()
@@ -456,10 +505,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let result = try {
                 verify_remote(parsed.repo, RemoteTarget { remote: parsed.remote, base: parsed.base }, parsed.expected_sha)?
             } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-                    return 2u8
-                },
+                err => { return cli_error(args, err) },
             }
             if parsed.json { write_stdout("${std.json.encode(result)}\n") }
             else { write_stdout("${result.status} ${result.remote}/${result.base} ${result.remote_sha}\n") }
@@ -477,10 +523,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let report = try {
                 run_check(parsed.repo, parsed.base, parsed.branches, parsed.gate_cmd, opts)?
             } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-                    return 2u8
-                },
+                err => { return cli_error(args, err) },
             }
             if parsed.json {
                 write_stdout("${format_json(report)}\n")
@@ -493,10 +536,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let report = try {
                 run_bisect(parsed.repo, parsed.base, parsed.branches, parsed.gate_cmd, opts)?
             } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-                    return 2u8
-                },
+                err => { return cli_error(args, err) },
             }
             if parsed.json {
                 write_stdout("${format_json(report)}\n")
@@ -511,10 +551,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let receipt = try {
                 run_plan(parsed.repo, parsed.base, parsed.branches, parsed.gate_cmd, opts, parsed.receipt)?
             } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-                    return 2u8
-                },
+                err => { return cli_error(args, err) },
             }
             if parsed.json {
                 write_stdout("${format_receipt_json(receipt)}\n")
@@ -537,10 +574,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let receipt = try {
                 run_apply(parsed.repo, parsed.receipt, apply_opts)?
             } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-                    return 2u8
-                },
+                err => { return cli_error(args, err) },
             }
             if parsed.json {
                 write_stdout("${format_apply_json(receipt)}\n")
@@ -560,10 +594,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             let receipt = try {
                 run_rollback(parsed.repo, rb_opts)?
             } catch {
-                err => {
-                    std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-                    return 2u8
-                },
+                err => { return cli_error(args, err) },
             }
             if parsed.json {
                 write_stdout("${format_apply_json(receipt)}\n")
@@ -628,15 +659,53 @@ priv fn telemetry_cmd(args: Vec<str>) -> str {
     ""
 }
 
+// Open on the calling thread before the pool starts, so Linux workers inherit
+// the blocked mask. Cancelling this scope also wakes nested bisect waves.
+priv fn watched_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Signals } fails { std.sys.IoError } {
+    let watcher = std.sync.Mutex.new(std.sys.Signals.open([.Int, .Term])?)
+    let done = std.sync.Atomic.new(false)
+    let status = 0u8
+    let result = try {
+        scope {
+            let token = std.tasks.scope_token()
+            let monitor = fork {
+                provide { std.sys.Signals.Live } {
+                    let code = 0u8
+                    while !done.load(.Acquire) {
+                        let received = watcher.with { mut w => std.sys.Signals.wait(w, .Some(10_000_000u64))? }
+                        if received is .Some(signal) {
+                            code = if signal == .Int { 130u8 } else { 143u8 }
+                            token.cancel()
+                            break
+                        }
+                    }
+                    code
+                }
+            }
+            status = run_cli(args)
+            done.store(true, .Release)
+            let signal = std.tasks.Task.join(move monitor)?
+            if signal != 0 { status = signal }
+        }
+    }
+    std.sys.Signals.close(std.sync.Mutex.into_inner(move watcher))?
+    result?
+    status
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btelemetry.TelemetrySys } {
         let args = std.os.args()
         let span = btelemetry.begin("bmerge", telemetry_cmd(args))
         let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
-            let status = run_cli(args)
+            let sub = telemetry_cmd(args)
+            let status = if sub == "check" || sub == "bisect" || sub == "plan" {
+                try { watched_cli(args)? } catch {
+                    std.sys.IoError { kind, .. } => cli_error(args, MergeError.IoFailed { detail: kind.message() }),
+                }
+            } else { run_cli(args) }
             (status, StdoutBytes.total())
         }
-        if code == 2u8 { std.sys.Stdio.eprintln("Try bmerge plan --base main --branches topic --gate-cmd 'blood test'") }
         btelemetry.finish_with_bytes(span, out_bytes, code)
         code
     }
@@ -663,7 +732,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.0")
+    assert(version() == "1.5.1")
 }
 
 test "merge_workflow_and_defaults" {

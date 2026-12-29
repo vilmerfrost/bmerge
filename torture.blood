@@ -821,7 +821,7 @@ pub fn run_torture_4_hostile_gate_crash_and_cleanup() -> str needs { std.sys.Env
     let gate_sigkill = r#"mkdir -p ro_trap/nested && echo junk > ro_trap/nested/file.tmp && chmod 555 ro_trap/nested && chmod 000 ro_trap && echo debris > "$TMPDIR/hostile_debris.tmp" && kill -9 $$"#
 
     // Hostile gate B: dumps 5+ MB noisy stderr (with non-UTF-8 bytes), drops temp files, kills itself with SIGABRT!
-    let gate_5mb_abort = r#"python3 -c 'import os, signal, sys; open("leftover_in_worktree.tmp", "w").write("junk"); open(os.path.join(os.environ.get("TMPDIR", "/tmp"), "leftover_in_tmp.tmp"), "w").write("junk"); chunk = b"\xff\xfeHOSTILE_STDERR_NOISE_LINE_0123456789\n" * 2048; [sys.stderr.buffer.write(chunk) for _ in range(70)]; sys.stderr.buffer.flush(); os.kill(os.getpid(), signal.SIGABRT)'"#
+    let gate_5mb_abort = r#"echo junk > leftover_in_worktree.tmp; echo junk > "$TMPDIR/leftover_in_tmp.tmp"; dd if=/dev/zero bs=65536 count=84 1>&2 2>/dev/null; printf '\377\376\nFAILED final line\n' >&2; kill -ABRT $$"#
 
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("TMPDIR", isolated_tmp)
@@ -831,9 +831,9 @@ pub fn run_torture_4_hostile_gate_crash_and_cleanup() -> str needs { std.sys.Env
             bdiff_json_path: "",
             depends_specs: [],
         })?
-        torture_assert(rep_a.status == "BISECT_COMPLETE", "expected BISECT_COMPLETE on SIGKILL hostile gate")?
+        torture_assert(rep_a.status == "BASE_RED", "expected BASE_RED on SIGKILL hostile gate")?
         torture_assert(rep_a.clean_branches.is_empty(), "expected 0 clean branches on always-crashing gate")?
-        torture_assert(rep_a.poison_branches.len() == 2u64, "expected 2 poison branches on SIGKILL gate")?
+        torture_assert(rep_a.poison_branches.is_empty(), "expected no poison branches on SIGKILL gate")?
 
         let leak_a = try {
             std.sys.Fs.list(isolated_tmp)?
@@ -846,8 +846,8 @@ pub fn run_torture_4_hostile_gate_crash_and_cleanup() -> str needs { std.sys.Env
 
         let rep_b = run_check(repo, "main", ["lane-1"], gate_5mb_abort, default_run_options())?
         torture_assert(rep_b.status == "BATCH_RED", "expected BATCH_RED on 5MB stderr + SIGABRT gate")?
-        torture_assert(!rep_b.failure_snippet.is_empty(), "expected non-empty failure snippet on 5MB stderr gate")?
-        torture_assert(rep_b.failure_snippet.len() <= 512u64, "failure snippet was not bounded (${rep_b.failure_snippet.len()} bytes)")?
+        torture_assert(rep_b.failure_snippet.ends_with("FAILED final line"), "expected final failure line on 5MB stderr gate")?
+        torture_assert(rep_b.failure_snippet.len() <= 480u64, "failure snippet was not bounded (${rep_b.failure_snippet.len()} bytes)")?
 
         let leak_b = try {
             std.sys.Fs.list(isolated_tmp)?
@@ -1130,7 +1130,7 @@ pub fn run_torture_7_pr_heads_identity_and_btest_gate() -> str needs { std.sys.E
 
     let (gate_cmd, gate_label) = match std.sys.which("btest", .BinaryOnly) {
         .Some(btest_bin) => ("$btest_bin pytest tests/ --engine bpy --no-cache --cache-dir $cache_dir", "btest"),
-        .None => (r#"python3 -c 'import glob, subprocess, sys; [sys.exit(1) for p in glob.glob("tests/test_*.py") if "99" in open(p).read()]'"#, "python3-fallback"),
+        .None => ("test ! -f tests/test_poison.py", "file gate"),
     }
 
     let receipt_path = std.path.join(tmp_path, "plan-t7.json")
@@ -1220,6 +1220,16 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     let before = torture_git(repo, ["for-each-ref"])?
     let apply_opts = default_apply_options()
     apply_opts.rollback_ref = "refs/bmerge/rollback/clean"
+    apply_opts.dry_run = true
+    let preview = run_apply(repo, path, apply_opts)?
+    torture_assert(preview.dry_run && preview.status == "REFUSED_WORKTREE", "dry apply missed checkout")?
+    torture_write_text(repo, "plan.json", "untracked")?
+    let dirty_preview = run_apply(repo, path, apply_opts)?
+    torture_assert(dirty_preview.status == "REFUSED_WORKTREE" && dirty_preview.message.contains("plan.json"), "dry apply missed dirty path")?
+    try { std.sys.Fs.remove(std.path.join(repo, "plan.json"))? } catch {
+        std.sys.IoError { kind, .. } => { fail MergeError.IoFailed { detail: kind.message() } },
+    }
+    apply_opts.dry_run = false
     let refused = run_apply(repo, path, apply_opts)?
     torture_assert(refused.status == "REFUSED_WORKTREE" && refused.message.contains("--sync-worktree"), "missing sync consent")?
     torture_assert(torture_git(repo, ["for-each-ref"])? == before, "refusal mutated refs")?
@@ -1233,6 +1243,7 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     torture_assert(torture_git(repo, ["for-each-ref"])? == before && torture_git(repo, ["status", "--porcelain"])?.is_empty(), "linked apply changed base")?
     let landed = run_apply(repo, path, apply_opts)?
     torture_assert(landed.status == "APPLIED", landed.message)?
+    torture_assert(!format_apply_human(landed).contains("GIT_ROLLBACK") && landed.rollback_cmd.contains("--sync-worktree"), "unsafe checked-out rollback hint")?
     torture_assert(torture_git(repo, ["status", "--porcelain"])?.is_empty(), "dirty status after sync")?
     torture_assert(torture_read_text(std.path.join(repo, "ok file.txt"))? == "ok", "missing checkout file")?
     let ident = torture_git(repo, ["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])?.trim()
@@ -1247,6 +1258,10 @@ pub fn run_torture_8_retry_and_sync() -> str needs { std.sys.Env, std.sys.Fs, st
     torture_assert(remote_rb.status == "REFUSED_WORKTREE" && remote_rb.message.contains("another worktree"), "linked rollback allowed")?
     torture_assert(torture_git(repo, ["rev-parse", "HEAD"])?.trim() == landed.new_base_sha && torture_git(repo, ["status", "--porcelain"])?.is_empty(), "linked rollback changed base")?
     torture_write_text(repo, "ok file.txt", "dirty")?
+    rb.dry_run = true
+    let preview_rb = run_rollback(repo, rb)?
+    torture_assert(preview_rb.status == "REFUSED_WORKTREE" && preview_rb.message.contains("ok file.txt"), "dry rollback missed dirty path")?
+    rb.dry_run = false
     let dirty = run_rollback(repo, rb)?
     torture_assert(dirty.status == "REFUSED_WORKTREE" && dirty.message.contains("dirty"), "dirty rollback allowed")?
     torture_assert(torture_git(repo, ["rev-parse", "HEAD"])?.trim() == landed.new_base_sha, "rollback moved HEAD")?
@@ -1314,7 +1329,7 @@ pub fn run_torture_9_split() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     "two dependents deferred, cohort_a=5 deferred=six conflicts_with=one TEXT_CONFLICT, trailers verbatim, 5/5 second parents, MATCH(0) REMOTE_MOVED(1) MISSING(1)"
 }
 
-/// Runs all 9 adversarial torture & concurrency stress tests against disposable temp git repos.
+/// Runs all 13 adversarial torture & concurrency stress tests against disposable temp git repos.
 pub fn run_torture_suite(
     bmerge_bin: str,
 ) -> TortureSuiteReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -1365,6 +1380,22 @@ pub fn run_torture_suite(
     let r9 = try run_torture_9_split()
     cases.push(record_case("torture_9_split", t9_start, std.sys.Clock.now(), move r9))
 
+    let t10_start = std.sys.Clock.now()
+    let r10 = try torture_stacks()
+    cases.push(record_case("torture_10_stacks", t10_start, std.sys.Clock.now(), move r10))
+
+    let t11_start = std.sys.Clock.now()
+    let r11 = try torture_history()
+    cases.push(record_case("torture_11_history", t11_start, std.sys.Clock.now(), move r11))
+
+    let t12_start = std.sys.Clock.now()
+    let r12 = try torture_dependencies()
+    cases.push(record_case("torture_12_dependencies", t12_start, std.sys.Clock.now(), move r12))
+
+    let t13_start = std.sys.Clock.now()
+    let r13 = try torture_signals(bmerge_bin)
+    cases.push(record_case("torture_13_signals", t13_start, std.sys.Clock.now(), move r13))
+
     let passed_count: u64 = 0u64
     let failed_count: u64 = 0u64
     for c in cases {
@@ -1390,12 +1421,7 @@ pub fn run_torture_suite(
 }
 
 pub fn format_torture_json(report: TortureSuiteReport) -> str {
-    let compact = std.json.encode<TortureSuiteReport>(report)
-    try {
-        std.json.format_pretty(compact)?
-    } catch {
-        std.json.Bad { .. } => compact,
-    }
+    std.json.encode<TortureSuiteReport>(report)
 }
 
 pub fn format_torture_human(report: TortureSuiteReport) -> str {

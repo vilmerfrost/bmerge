@@ -62,6 +62,7 @@ pub struct ApplyReceipt {
     pub receipt_path: str,
     pub refold_hint: str,
     pub rollback_cmd: str,
+    pub git_rollback: str = "",
     pub message: str,
     pub elapsed_ms: u64,
 }
@@ -169,6 +170,13 @@ priv fn validate_ref_format(repo_path: str, ref_name: str, label: str) needs { s
     }
 }
 
+priv fn local_branch_ref(name: str, full: str) -> str fails { MergeError } {
+    if !full.starts_with("refs/heads/") {
+        fail MergeError.InvalidRef { ref_name: name.clone(), detail: "not a local branch. Pass --base main" }
+    }
+    full.clone()
+}
+
 priv fn resolve_full_branch_ref(repo_path: str, base_name: str) -> str needs { std.sys.Process } fails { MergeError } {
     let trimmed = base_name.trim()
     if trimmed.is_empty() {
@@ -176,7 +184,7 @@ priv fn resolve_full_branch_ref(repo_path: str, base_name: str) -> str needs { s
     }
     if trimmed.starts_with("refs/") {
         validate_ref_format(repo_path, trimmed, "--base")?
-        return trimmed
+        return local_branch_ref(trimmed, trimmed)?
     }
     if trimmed == "HEAD" {
         let out = run_cmd_apply(git_cmd_apply(repo_path, ["symbolic-ref", "-q", "HEAD"]))?
@@ -188,7 +196,7 @@ priv fn resolve_full_branch_ref(repo_path: str, base_name: str) -> str needs { s
         }
         let full = out.stdout.trim()
         validate_ref_format(repo_path, full, "--base")?
-        return full
+        return local_branch_ref(trimmed, full)?
     }
     let out = run_cmd_apply(git_cmd_apply(repo_path, ["rev-parse", "--symbolic-full-name", trimmed.clone()]))?
     if exit_code_apply(out.status) != 0i64 {
@@ -197,13 +205,7 @@ priv fn resolve_full_branch_ref(repo_path: str, base_name: str) -> str needs { s
         fail MergeError.InvalidRef { ref_name: trimmed, detail: fallback }
     }
     let full = out.stdout.trim()
-    if !full.starts_with("refs/") {
-        fail MergeError.InvalidRef {
-            ref_name: trimmed,
-            detail: "base ref did not resolve to a branch ref under 'refs/'",
-        }
-    }
-    full
+    local_branch_ref(trimmed, full)?
 }
 
 priv fn is_ancestor(repo_path: str, ancestor: str, descendant: str) -> bool needs { std.sys.Process } fails { MergeError } {
@@ -218,18 +220,6 @@ priv fn is_ancestor(repo_path: str, ancestor: str, descendant: str) -> bool need
     let detail = out.stderr.trim()
     let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
     fail MergeError.GitFailed { op: "merge-base --is-ancestor", detail: fallback }
-}
-
-priv fn compute_merge_base_apply(repo_path: str, base_commit: str, branch_sha: str) -> str needs { std.sys.Process } fails { MergeError } {
-    let out = run_cmd_apply(git_cmd_apply(repo_path, ["merge-base", base_commit.clone(), branch_sha.clone()]))?
-    if exit_code_apply(out.status) != 0i64 {
-        return base_commit.clone()
-    }
-    let mb = out.stdout.trim()
-    if mb.is_empty() {
-        return base_commit.clone()
-    }
-    mb
 }
 
 priv fn split_nul_apply(raw: str) -> Vec<str> {
@@ -255,7 +245,6 @@ priv fn split_nul_apply(raw: str) -> Vec<str> {
 
 priv struct MergeTreeSpec {
     pub repo_path: str,
-    pub merge_base: str,
     pub acc_tree: str,
     pub branch_sha: str,
     pub branch_name: str,
@@ -268,7 +257,6 @@ priv fn merge_tree_write(spec: MergeTreeSpec) -> str needs { std.sys.Process } f
         "--name-only",
         "--no-messages",
         "-z",
-        "--merge-base=${spec.merge_base}",
         spec.acc_tree.clone(),
         spec.branch_sha.clone(),
     ]
@@ -352,8 +340,8 @@ priv fn checked_out_base(repo: str, base: str) -> bool needs { std.sys.Process }
     head.stdout.trim() == base
 }
 
-priv fn clean_checkout(repo: str) -> bool needs { std.sys.Process } fails { MergeError } {
-    run_git_apply_ok(repo, "status", ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty()
+priv fn checkout_changes(repo: str) -> str needs { std.sys.Process } fails { MergeError } {
+    run_git_apply_ok(repo, "status", ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?
 }
 
 // NUL fields keep paths and lock reasons distinct even with embedded newlines.
@@ -376,8 +364,10 @@ priv fn checkout_refusal(update: CasRefUpdate, sync: bool, consent: bool) -> str
         return "base is checked out in another worktree. Run from that checkout to sync it"
     }
     if !sync { return "" }
-    if !clean_checkout(update.repo_path)? {
-        return "checked-out base has a dirty worktree or index. Commit or stash changes first"
+    let dirty = checkout_changes(update.repo_path)?.lines()
+    if !dirty.is_empty() {
+        let paths = std.text.join(dirty.slice(0, std.num.min(dirty.len(), 5u64)), ", ")
+        return "checked-out base has a dirty worktree or index ($paths). Commit or stash changes first"
     }
     if !consent { return "base is checked out. Pass --sync-worktree to update its clean checkout" }
     let _ = run_git_apply_ok(update.repo_path, "preflight checkout", [
@@ -406,7 +396,7 @@ priv fn sync_checkout(update: CasRefUpdate) needs { std.sys.Process } fails { Me
         fail MergeError.GitFailed { op: "sync checkout", detail: "HEAD changed after ref update" }
     }
     let _ = run_git_apply_ok(repo, "read-tree", ["read-tree", "-m", "-u", old.clone(), tip.clone()])?
-    if !clean_checkout(repo)? {
+    if !checkout_changes(repo)?.is_empty() {
         fail MergeError.GitFailed { op: "sync checkout", detail: "working tree or index changed during ref update" }
     }
 }
@@ -474,12 +464,11 @@ priv fn append_str_bytes(mut buf: Vec<u8>, s: str) {
     }
 }
 
-priv fn run_update_ref_stdin_tx(
-    repo_path: str,
-    reflog_msg: str,
+priv fn run_git_stdin(
+    cmd: std.sys.Command,
+    op: str,
     payload: Vec<u8>,
 ) -> std.sys.Output needs { std.sys.Process } fails { MergeError } {
-    let cmd = git_cmd_apply(repo_path, ["update-ref", "--stdin", "-z", "-m", reflog_msg.clone()])
     let opts = std.sys.SpawnOptions {
         stdin: .Pipe,
         stdout: .Capture,
@@ -493,7 +482,7 @@ priv fn run_update_ref_stdin_tx(
     } catch {
         std.sys.IoError { kind, path, .. } => {
             let msg = kind.message()
-            fail MergeError.IoFailed { detail: "failed to spawn git update-ref --stdin: $msg ($path)" }
+            fail MergeError.IoFailed { detail: "failed to spawn git $op: $msg ($path)" }
         },
     }
     let write_res = try std.sys.IoChild.write_all(mut child, payload.view_of())
@@ -503,11 +492,11 @@ priv fn run_update_ref_stdin_tx(
     } catch {
         std.sys.IoError { kind, path, .. } => {
             let msg = kind.message()
-            fail MergeError.IoFailed { detail: "failed to reap git update-ref --stdin: $msg ($path)" }
+            fail MergeError.IoFailed { detail: "failed to reap git $op: $msg ($path)" }
         },
     }
     if write_res.is_err() && exit_code_apply(out.status) == 0i64 {
-        fail MergeError.IoFailed { detail: "failed to write payload to git update-ref --stdin" }
+        fail MergeError.IoFailed { detail: "failed to write payload to git $op" }
     }
     out
 }
@@ -539,7 +528,7 @@ priv fn cas_update_ref(upd: CasRefUpdate) -> bool needs { std.sys.Process, std.s
             append_str_bytes(mut payload, upd.rollback_sha)
             payload.push(0u8)
             payload.push(0u8)
-            run_update_ref_stdin_tx(upd.repo_path, upd.reflog_msg, payload)?
+            run_git_stdin(git_cmd_apply(upd.repo_path, ["update-ref", "--stdin", "-z", "-m", upd.reflog_msg.clone()]), "update-ref --stdin", payload)?
         } else {
             let args: Vec<str> = [
                 "update-ref",
@@ -573,19 +562,32 @@ priv fn cas_update_ref(upd: CasRefUpdate) -> bool needs { std.sys.Process, std.s
     false
 }
 
+priv fn shell_arg(value: str) -> str {
+    "'${value.replace("'", "'\\''")}'"
+}
+
 priv fn build_refold_hint(
     repo_path: str,
     base_name: str,
     receipt_path: str,
-    branches: Vec<str>,
+    receipt: TrainReceipt,
     override_cmd: str,
 ) -> str {
     let custom = override_cmd.trim()
     if !custom.is_empty() {
         return custom
     }
-    let joined = std.text.join(branches, ",")
-    "bmerge plan --repo $repo_path --base $base_name --branches $joined --gate-cmd \"<GATE_CMD>\" --receipt $receipt_path"
+    // Older v1 receipts have no gate. Never print a guessed command.
+    if receipt.gate_cmd.is_empty() { return "" }
+    let joined = std.text.join(receipt.original_branches, ",")
+    let cmd = "bmerge plan --repo ${shell_arg(repo_path)} --base ${shell_arg(base_name)} --branches ${shell_arg(joined)}"
+    cmd.push(" --gate-cmd ${shell_arg(receipt.gate_cmd)} --jobs ${receipt.jobs} --retry-failed ${receipt.retry_failed}")
+    for spec in receipt.depends_specs { cmd.push(" --depends ${shell_arg(spec)}") }
+    if receipt.split { cmd.push(" --overlap-strategy split") }
+    if !receipt.meta_path.is_empty() { cmd.push(" --branch-meta ${shell_arg(receipt.meta_path)}") }
+    if !receipt.bdiff_json_path.is_empty() { cmd.push(" --bdiff-json ${shell_arg(receipt.bdiff_json_path)}") }
+    cmd.push(" --receipt ${shell_arg(receipt_path)}")
+    cmd
 }
 
 priv fn read_and_validate_receipt(receipt_path: str) -> TrainReceipt needs { std.sys.Fs } fails { MergeError } {
@@ -732,7 +734,10 @@ pub fn run_apply_with_off(
 
     // 2. Read & validate receipt integrity.
     let receipt = read_and_validate_receipt(receipt_path)?
-    if !opts.meta_path.is_empty() { receipt.branch_meta = read_meta(opts.meta_path)? }
+    if !opts.meta_path.is_empty() {
+        receipt.branch_meta = read_meta(opts.meta_path)?
+        receipt.meta_path = opts.meta_path.clone()
+    }
     check_meta(receipt.branch_meta)?
     let base_name = if !opts.base_override.trim().is_empty() {
         opts.base_override.trim()
@@ -747,16 +752,11 @@ pub fn run_apply_with_off(
         validate_rollback_ref_hygiene(repo_path, rollback_ref_clean, full_base_ref)?
     }
 
-    let refold_branches = if !receipt.reordered_branches.is_empty() {
-        receipt.reordered_branches.clone()
-    } else {
-        receipt.land_branches.clone()
-    }
     let refold_hint = build_refold_hint(
         repo_path,
         base_name,
         receipt_path,
-        refold_branches,
+        receipt,
         opts.refold_cmd,
     )
 
@@ -850,7 +850,7 @@ pub fn run_apply_with_off(
     }
 
     // 5. Speculatively fold land_branches in read-only merge-tree and verify exact `final_tree_sha`
-    // BEFORE creating any commits, returning dry-run, or mutating any refs.
+    // BEFORE creating landing commits, returning dry-run, or mutating any refs.
     let base_tree = run_git_apply_ok(
         repo_path,
         "rev-parse base tree",
@@ -870,10 +870,8 @@ pub fn run_apply_with_off(
             step_included.push(false)
             continue
         }
-        let mb = compute_merge_base_apply(repo_path, expected_base_sha, b_sha)?
         let next_tree = merge_tree_write(MergeTreeSpec {
             repo_path: repo_path.clone(),
-            merge_base: mb,
             acc_tree: fold_commit.clone(),
             branch_sha: b_sha.clone(),
             branch_name: b.clone(),
@@ -888,7 +886,7 @@ pub fn run_apply_with_off(
                     "-c", "user.email=bmerge@localhost",
                     "commit-tree",
                     fold_tree.clone(),
-                    "-p", fold_commit.clone(),
+                    "-p", fold_commit.clone(), "-p", b_sha.clone(),
                     "-m", "bmerge speculative apply fold",
                 ],
             )?
@@ -904,14 +902,18 @@ pub fn run_apply_with_off(
         }
     }
 
-    // 6. Dry-run exits cleanly with zero ref mutations after passing ALL safety & tree checks.
+    // read-tree accepts a tree ID for the same non-mutating preflight as the real landing.
     if opts.dry_run {
+        let refusal = checkout_refusal(CasRefUpdate {
+            repo_path: repo_path.clone(), ref_name: full_base_ref.clone(), new_sha: fold_tree.clone(),
+            expected_old_sha: expected_base_sha.clone(), rollback_ref: "", rollback_sha: "", reflog_msg: "",
+        }, checked_out_base(repo_path, full_base_ref)?, opts.sync_worktree)?
         let end_ns = std.sys.Clock.now()
         return ApplyReceipt {
             schema_version: "bmerge.apply_receipt.v1",
             bmerge_version: version(),
             mode: "apply",
-            status: "DRY_RUN",
+            status: if refusal.is_empty() { "DRY_RUN" } else { "REFUSED_WORKTREE" },
             dry_run: true,
             conductor_opt_out_env: "BMERGE_OFF=1",
             base: base_name.clone(),
@@ -929,7 +931,7 @@ pub fn run_apply_with_off(
             receipt_path: receipt_path.clone(),
             refold_hint: "",
             rollback_cmd: "",
-            message: "dry-run verified: $batch_size branch(es) ready to land atomically on '$base_name' ($current_base_sha); zero refs changed",
+            message: if refusal.is_empty() { "dry-run verified: $batch_size branch(es) ready to land atomically on '$base_name' ($current_base_sha); zero refs changed" } else { refusal },
             elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
         }
     }
@@ -975,6 +977,11 @@ pub fn run_apply_with_off(
         }
         cur_commit = commit_sha.clone()
         commits_created.push(move commit_sha)
+    }
+
+    let landed_tree = run_git_apply_ok(repo_path, "verify landing tree", ["rev-parse", "--verify", "${cur_commit}^{tree}"])?
+    if landed_tree != expected_tree {
+        fail MergeError.InvalidInput { detail: "landing tree '$landed_tree' differs from final_tree_sha '$expected_tree', zero refs changed" }
     }
 
     // 8. Atomically CAS-update `--base` AND optional `--rollback-ref` in one all-or-nothing git transaction.
@@ -1024,7 +1031,7 @@ pub fn run_apply_with_off(
     }
 
     let sync_error = finish_checkout(update, sync)
-    let rollback_cmd = "bmerge rollback --repo $repo_path --base $base_name --to $expected_base_sha --expected-current $cur_commit"
+    let rollback_cmd = "bmerge rollback --repo ${shell_arg(repo_path)} --base ${shell_arg(base_name)} --to $expected_base_sha --expected-current $cur_commit"
     if sync { rollback_cmd.push(" --sync-worktree") }
     let end_ns = std.sys.Clock.now()
     ApplyReceipt {
@@ -1035,7 +1042,7 @@ pub fn run_apply_with_off(
         dry_run: false,
         conductor_opt_out_env: "BMERGE_OFF=1",
         base: base_name.clone(),
-        base_ref: full_base_ref,
+        base_ref: full_base_ref.clone(),
         old_base_sha: expected_base_sha.clone(),
         expected_base_sha: expected_base_sha.clone(),
         new_base_sha: cur_commit.clone(),
@@ -1049,6 +1056,7 @@ pub fn run_apply_with_off(
         receipt_path: receipt_path.clone(),
         refold_hint: "",
         rollback_cmd,
+        git_rollback: if sync { "" } else { "git -C ${shell_arg(repo_path)} update-ref ${shell_arg(full_base_ref)} $expected_base_sha $cur_commit" },
         message: if sync_error.is_empty() {
             "applied $batch_size branch(es) atomically to '$base_name' ($expected_base_sha -> $cur_commit)"
         } else { sync_error },
@@ -1144,13 +1152,25 @@ pub fn run_rollback(
         }
     }
 
+    let reflog_msg = "bmerge rollback: restore $base_name to $target_sha"
+    let update = CasRefUpdate {
+        repo_path: repo_path.clone(),
+        ref_name: full_base_ref.clone(),
+        new_sha: target_sha.clone(),
+        expected_old_sha: expected_sha.clone(),
+        rollback_ref: "",
+        rollback_sha: "",
+        reflog_msg,
+    }
+    let sync = checked_out_base(repo_path, full_base_ref)?
+    let refusal = checkout_refusal(update, sync, opts.sync_worktree)?
     if opts.dry_run {
         let end_ns = std.sys.Clock.now()
         return ApplyReceipt {
             schema_version: "bmerge.apply_receipt.v1",
             bmerge_version: version(),
             mode: "rollback",
-            status: "DRY_RUN",
+            status: if refusal.is_empty() { "DRY_RUN" } else { "REFUSED_WORKTREE" },
             dry_run: true,
             conductor_opt_out_env: "BMERGE_OFF=1",
             base: base_name.clone(),
@@ -1168,23 +1188,11 @@ pub fn run_rollback(
             receipt_path: "",
             refold_hint: "",
             rollback_cmd: "",
-            message: "dry-run verified: '$base_name' ($current_sha) ready to roll back to $target_sha; zero refs changed",
+            message: if refusal.is_empty() { "dry-run verified: '$base_name' ($current_sha) ready to roll back to $target_sha; zero refs changed" } else { refusal },
             elapsed_ms: elapsed_ms_apply(start_ns, end_ns),
         }
     }
 
-    let reflog_msg = "bmerge rollback: restore $base_name to $target_sha"
-    let update = CasRefUpdate {
-        repo_path: repo_path.clone(),
-        ref_name: full_base_ref.clone(),
-        new_sha: target_sha.clone(),
-        expected_old_sha: expected_sha.clone(),
-        rollback_ref: "",
-        rollback_sha: "",
-        reflog_msg,
-    }
-    let sync = checked_out_base(repo_path, full_base_ref)?
-    let refusal = checkout_refusal(update, sync, opts.sync_worktree)?
     let updated = refusal.is_empty() && cas_update_ref(update)?
     if !updated {
         let actual_now = resolve_commit_opt(repo_path, full_base_ref)? ?? ""
@@ -1251,12 +1259,7 @@ pub fn run_rollback(
 }
 
 pub fn format_apply_json(receipt: ApplyReceipt) -> str {
-    let compact = std.json.encode<ApplyReceipt>(receipt)
-    try {
-        std.json.format_pretty(compact)?
-    } catch {
-        std.json.Bad { .. } => compact,
-    }
+    std.json.encode<ApplyReceipt>(receipt)
 }
 
 pub fn format_apply_human(receipt: ApplyReceipt) -> str {
@@ -1296,8 +1299,8 @@ pub fn format_apply_human(receipt: ApplyReceipt) -> str {
     }
     if !receipt.rollback_cmd.is_empty() {
         out.push("  ROLLBACK_CMD: ${receipt.rollback_cmd}\n")
-        if !receipt.base_ref.is_empty() && !receipt.new_base_sha.is_empty() {
-            out.push("  GIT_ROLLBACK: git update-ref ${receipt.base_ref} ${receipt.rollback_sha} ${receipt.new_base_sha}\n")
+        if !receipt.git_rollback.is_empty() {
+            out.push("  GIT_ROLLBACK: ${receipt.git_rollback}\n")
         }
     }
     out.push("  timing: ${receipt.elapsed_ms} ms\n")

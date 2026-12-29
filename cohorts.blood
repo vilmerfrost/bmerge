@@ -68,6 +68,35 @@ priv fn defer_consumers(ordered: Vec<str>, remaining: Vec<u64>, dependencies: Ve
     blocked
 }
 
+// --stdin emits one NUL-terminated record per input pair, with an empty
+// field after the optional paths. Its status is 1 for clean, 0 for conflict.
+priv fn merge_pairs(ctx: RepoContext, ordered: Vec<str>, pairs: Vec<(u64, u64)>, mut edges: Vec<Vec<u64>>) needs { std.sys.Process } fails { MergeError } {
+    let input = ""
+    for (i, j) in pairs {
+        let a = ctx.branch_commits.get_cloned(ordered[j]) ?? ""
+        let b = ctx.branch_commits.get_cloned(ordered[i]) ?? ""
+        input.push("$a $b\n")
+    }
+    let cmd = git_cmd(ctx.repo_path, ["merge-tree", "--write-tree", "--stdin", "--name-only", "--no-messages"])
+    let out = run_git_stdin(cmd, "merge-tree --stdin", std.bytes.of_str(input))?
+    let records = out.stdout.split("\0\0")
+    if exit_code_of(out.status) != 0 || !out.stdout.ends_with("\0\0") || records.len() != pairs.len() + 1 {
+        let names = std.text.join(ordered, ", ")
+        fail MergeError.GitFailed { op: "pairwise merge-tree ($names)", detail: "incomplete batch. ${out.stderr.trim()}" }
+    }
+    for k in 0u64..pairs.len() {
+        let (i, j) = pairs[k]
+        let fields = records[k].split("\0")
+        if fields.len() < 2 || !valid_oid(fields[1]) || (fields[0] != "0" && fields[0] != "1") {
+            fail MergeError.GitFailed { op: "merge-tree --stdin", detail: "invalid result for ${ordered[j]} and ${ordered[i]}" }
+        }
+        if fields[0] == "0" {
+            edges[i].push(j)
+            edges[j].push(i)
+        }
+    }
+}
+
 priv fn split_cohorts(repo: str, base: str, branches: Vec<str>, opts: RunOptions) -> Split needs { std.sys.Fs, std.sys.Process } fails { MergeError } {
     let ordered = prepare_ordered_branches(branches, opts)?.reordered_branches
     // Ordering deduplicates edges by pair. Retain explicit constraints even
@@ -79,22 +108,19 @@ priv fn split_cohorts(repo: str, base: str, branches: Vec<str>, opts: RunOptions
     let ctx = open_repo(repo, base, ordered)?
     let edges: Vec<Vec<u64>> = []
     let remaining: Vec<u64> = []
+    let pairs: Vec<(u64, u64)> = []
     for i in 0u64..ordered.len() {
         edges.push([])
         remaining.push(i)
         for j in 0u64..i {
-            let a = ctx.branch_commits.get_cloned(ordered[j]) ?? ""
-            let b = ctx.branch_commits.get_cloned(ordered[i]) ?? ""
-            let out = run_cmd_capture(git_cmd(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b]))?
-            let code = exit_code_of(out.status)
-            if code == 1 && !out.stdout.trim().is_empty() {
-                edges[i].push(j)
-                edges[j].push(i)
-            } else if code != 0 {
-                fail MergeError.GitFailed { op: "pairwise merge-tree", detail: out.stderr.trim() }
+            pairs.push((i, j))
+            if pairs.len() == 200 {
+                merge_pairs(ctx, ordered, pairs, mut edges)?
+                pairs.clear()
             }
         }
     }
+    if !pairs.is_empty() { merge_pairs(ctx, ordered, pairs, mut edges)? }
     let split = Split { base_commit: ctx.base_commit, shas: ctx.branch_commits }
     while !remaining.is_empty() {
         let best: Vec<u64> = []

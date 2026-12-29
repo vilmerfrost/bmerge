@@ -332,7 +332,7 @@ pub fn order_branches(branches: Vec<str>, edges: Vec<DepEdge>) -> OrderingResult
     let n = branches.len()
     let branch_idx = Map.new<str, u64>()
     for i in 0u64..n {
-        branch_idx.insert(branches[i].clone(), i)
+        branch_idx.insert(strip_heads_prefix(branches[i]), i)
     }
 
     let out_adj: Vec<Vec<u64>> = []
@@ -349,8 +349,8 @@ pub fn order_branches(branches: Vec<str>, edges: Vec<DepEdge>) -> OrderingResult
     let cycles: Vec<OrderingCycle> = []
 
     for e in edges {
-        let p_opt = branch_idx.get_cloned(e.producer)
-        let c_opt = branch_idx.get_cloned(e.consumer)
+        let p_opt = branch_idx.get_cloned(strip_heads_prefix(e.producer))
+        let c_opt = branch_idx.get_cloned(strip_heads_prefix(e.consumer))
         if p_opt is .Some(p_idx) {
             if c_opt is .Some(c_idx) {
                 if p_idx == c_idx {
