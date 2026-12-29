@@ -1,6 +1,7 @@
 # bmerge Status
 
-- **Toolchain:** Blood `0.0.25`
+- **Version:** `1.5.0`
+- **Toolchain:** Blood `0.0.26`
 - **Status:** **Slice 2 + Adversarial Torture & Concurrency Stress Pass complete** — Safe Atomic Batch Landing (`bmerge apply`), Transactional CAS Base/Rollback Ref Updates, Rollback (`bmerge rollback`), `BMERGE_OFF=1` Opt-Out, and `bmerge torture-check [--all] [--json]` (`9/9 PASS`) verified and built (`./bmerge`)
 
 ## Milestones

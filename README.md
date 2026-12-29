@@ -3,6 +3,12 @@
   <img src="logo/wordmark-light.svg" alt="bmerge" height="56">
 </picture>
 
+## Version 1.5.0
+
+Run `bmerge --help` for a complete `plan -> verify-remote -> apply -> rollback` example. The example previews rollback with `--dry-run`. All commands use the current directory unless you pass `--repo PATH`.
+
+Use `bmerge COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with an example.
+
 bmerge tests a queue of ready branches together instead of one at a time, in [Blood](https://blood-lang.org). It folds them into one tree and runs your gate once. If the gate fails, it finds the branch that broke it, or the two branches that only break together.
 
 `plan` records the tested tree and branch heads in a receipt. `apply` verifies that receipt and updates the base and optional rollback ref in one compare-and-swap transaction.
@@ -61,7 +67,7 @@ One at a time was faster for 8 lanes with two bad ones, and for 8 lanes where tw
 ## Build
 
 ```sh
-blood build --release -o bmerge    # needs Blood 0.0.25, and git 2.40 or newer to run
+blood build --release -o bmerge    # needs Blood 0.0.26, and git 2.40 or newer to run
 ```
 
 ## Use

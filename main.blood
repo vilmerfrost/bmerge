@@ -1,7 +1,7 @@
 namespace bmerge
 
 pub fn version() -> str {
-    "0.1.0"
+    "1.5.0"
 }
 
 @derive(Copy, Eq, Show)
@@ -47,7 +47,34 @@ pub struct CliArgs {
 }
 
 pub fn usage_text() -> str {
-    "bmerge 0.1.0 — Blood speculative batch merge-train & parallel O(log N) bisector\n\nUsage:\n  bmerge check         --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge bisect        --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--json]\n  bmerge plan          --repo PATH --base REF --branches b1,b2,... --gate-cmd \"...\" [--jobs N] [--retry-failed N] [--bdiff-json PATH] [--depends \"c:p,...\"] [--overlap-strategy split] [--branch-meta PATH] [--receipt PATH] [--json]\n  bmerge apply         --repo PATH --receipt PATH [--branch-meta PATH] [--base REF] [--sync-worktree] [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit] [--rollback-ref refs/bmerge/rollback/<id>] [--refold-cmd \"...\"] [--dry-run] [--json]\n  bmerge rollback      --repo PATH [--base main] --to SHA --expected-current SHA [--sync-worktree] [--dry-run] [--json]\n  bmerge verify-remote --repo PATH [--remote origin] [--base main] --expected-sha SHA [--json]\n  bmerge torture-check [--all] [--json]\n  bmerge --version\n  bmerge --help\n\nBisect and plan retry failed gates once by default. Use --retry-failed 0 to disable.\n"
+    r#"Use this instead of manual git merge trains
+bmerge plan --base main --branches topic --gate-cmd 'blood test' --json
+
+Workflow    plan -> verify-remote -> apply -> rollback (only to undo)
+Run from a clean checkout with local branches main and topic, and remote origin.
+(
+  set -e
+  receipt=$(mktemp)
+  before=$(git rev-parse main)
+  bmerge plan --base main --branches topic --gate-cmd 'blood test' --receipt "$receipt"
+  bmerge verify-remote --base main --expected-sha "$before"
+  bmerge apply --receipt "$receipt" --sync-worktree
+  landed=$(git rev-parse main)
+  bmerge rollback --base main --to "$before" --expected-current "$landed" --dry-run
+)
+Remove --dry-run only to undo the landing.
+
+Common    --repo PATH (default .)  --json  --help  --version
+check     --base REF --branches A,B --gate-cmd CMD [--depends B:A] [--bdiff-json PATH]
+bisect    check options plus --jobs N and --retry-failed N (default 1)
+plan      bisect options plus --receipt PATH --overlap-strategy split --branch-meta PATH
+verify-remote  --expected-sha SHA [--remote origin] [--base main]
+apply     --receipt PATH [--base REF] [--sync-worktree] [--dry-run] [--branch-meta PATH]
+          [--author-name NAME] [--author-email EMAIL] [--preserve-pr-heads|--merge-commit]
+          [--rollback-ref refs/bmerge/rollback/ID] [--refold-cmd CMD]
+rollback  --to SHA --expected-current SHA [--base main] [--sync-worktree] [--dry-run]
+torture-check [--all]
+"#
 }
 
 priv fn parse_branch_list(raw: str) -> Vec<str> {
@@ -63,7 +90,7 @@ priv fn parse_branch_list(raw: str) -> Vec<str> {
 }
 
 priv fn take_flag_value(args: Vec<str>, idx: u64, flag_name: str) -> str fails { MergeError } {
-    if idx + 1u64 >= args.len() {
+    if idx + 1u64 >= args.len() || args[idx + 1].starts_with("--") || args[idx + 1].trim().is_empty() {
         fail MergeError.InvalidInput { detail: "missing value for $flag_name" }
     }
     args[idx + 1u64].clone()
@@ -119,6 +146,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         return empty_cli_args(.Help)
     }
     if first == "-V" || first == "--version" || first == "version" {
+        if args.len() > 1 {
+            if args[1] == "--help" || args[1] == "-h" { return empty_cli_args(.Help) }
+            fail MergeError.InvalidInput { detail: "unexpected version argument ${args[1]}" }
+        }
         return empty_cli_args(.Version)
     }
 
@@ -144,7 +175,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     let meta_path = ""
     let remote = "origin"
     let expected_sha = ""
-    let repo = ""
+    let repo = "."
     let base = ""
     let branches: Vec<str> = []
     let gate_cmd = ""
@@ -165,9 +196,15 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
     let all = false
     let json = false
 
+    let seen = Set.new<str>()
     let i: u64 = 1u64
     while i < args.len() {
         let arg = args[i]
+        let flag = if arg == "-j" { "--jobs" } else if arg.contains("=") { arg.split("=")[0].clone() } else { arg.clone() }
+        if flag != "--depends" && flag != "--branches" && !seen.insert(flag.clone()) {
+            fail MergeError.InvalidInput { detail: "repeated option $flag" }
+        }
+        if arg == "${flag}=" { fail MergeError.InvalidInput { detail: "missing value for $flag" } }
         if arg == "-h" || arg == "--help" {
             return empty_cli_args(.Help)
         } else if mode == .Plan && arg == "--overlap-strategy" {
@@ -187,7 +224,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         } else if arg == "--json" {
             json = true
             i = i + 1u64
-        } else if arg == "--all" {
+        } else if mode == .TortureCheck && arg == "--all" {
             all = true
             i = i + 1u64
         } else if (mode == .Apply || mode == .Rollback) && arg == "--sync-worktree" {
@@ -219,10 +256,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
                 _ => { fail MergeError.InvalidInput { detail: "--retry-failed requires a nonnegative integer" } },
             }
             i += 1
-        } else if arg == "--dry-run" {
+        } else if (mode == .Apply || mode == .Rollback) && arg == "--dry-run" {
             dry_run = true
             i = i + 1u64
-        } else if arg == "--preserve-pr-heads" || arg == "--merge-commit" {
+        } else if mode == .Apply && (arg == "--preserve-pr-heads" || arg == "--merge-commit") {
             preserve_pr_heads = true
             i = i + 1u64
         } else if arg == "--repo" {
@@ -315,7 +352,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs fails { MergeError } {
         .VerifyRemote => {
             if base.is_empty() { base = "main" }
             if repo.is_empty() || remote.is_empty() || remote.starts_with("-") || !valid_oid(expected_sha) {
-                fail MergeError.InvalidInput { detail: "verify-remote needs --repo, a remote and a full --expected-sha" }
+                fail MergeError.InvalidInput { detail: "verify-remote needs a valid --remote ($remote) and full --expected-sha ($expected_sha)" }
             }
         },
         .TortureCheck | .Help | .Version => {},
@@ -404,7 +441,6 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     } catch {
         err => {
             std.sys.Stdio.eprintln("bmerge error: ${err.describe()}")
-            std.sys.Stdio.eprintln(usage_text())
             return 2u8
         },
     }
@@ -559,10 +595,20 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        run_cli(args)
+        let code = run_cli(args)
+        if code == 2u8 { std.sys.Stdio.eprintln("Try bmerge plan --base main --branches topic --gate-cmd 'blood test'") }
+        code
     }
 }
 
 test "version_nonempty" {
-    assert(version() == "0.1.0")
+    assert(version() == "1.5.0")
+}
+
+test "merge_workflow_and_defaults" {
+    let a = parse_cli_args(["plan", "--base", "main", "--branches", "topic", "--gate-cmd", "blood test"])?
+    assert a.repo == "."
+    assert usage_text().contains("plan -> verify-remote -> apply -> rollback")
+    assert (try parse_cli_args(["apply", "--receipt", "--json"])).is_err()
+    assert (try parse_cli_args(["apply", "--receipt", "a", "--receipt=b"])).is_err()
 }
