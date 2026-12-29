@@ -18,7 +18,7 @@
 
 - `blood check`: **pass** (`ok: check`)
 - `blood lint`: **pass** (`0` lint findings)
-- `blood test`: **pass** (`40/40` tests passing)
+- `blood test`: **pass** (`46/46` tests passing)
 - `blood build --release -o ./bmerge`: **pass**
 - `./bmerge torture-check --all`: **9/9 PASS**
 

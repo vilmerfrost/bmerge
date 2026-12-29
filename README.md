@@ -80,6 +80,10 @@ blood build --release -o bmerge    # needs Blood 0.0.26, and git 2.40 or newer t
 
 Branches that conflict as text are dropped before the gate runs. Each gate runs in a temporary copy without `.git`. Only `apply` and `rollback` update refs.
 
+## Local usage log
+
+Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, paths or output, and nothing leaves the machine. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it.
+
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 
 ## License
