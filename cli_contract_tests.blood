@@ -20,6 +20,7 @@ test "cli_contract_bmerge" {
             assert help.contains("manual git merge trains") && help.contains("plan --base main")
             for sub in "plan apply rollback verify-remote check bisect torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
+                assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }
             let bad: Vec<(Vec<str>, str)> = [
                 (["plan", "--unknown"], "--unknown"),

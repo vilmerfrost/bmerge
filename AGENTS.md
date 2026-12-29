@@ -32,4 +32,4 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 For split plans, gate only `cohort_a` and apply only `land_branches`. Keep deferred branches and their transitive `--depends` consumers out of the landing transaction. Test `--branch-meta`, second parents and read-only `verify-remote` with torture #9.
 
-Build with `blood build --release -o bmerge` before the release test run. The `cli_contract_bmerge` test exercises that binary when present.
+Build with `blood build --release -o bmerge` before the release test run. The `cli_contract_bmerge` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.
