@@ -3,9 +3,9 @@
   <img src="logo/wordmark-light.svg" alt="bmerge" height="56">
 </picture>
 
-## Version 1.6.1
+## Version 1.7.0
 
-`btelemetry` 0.3.0 records refused apply and rollback receipts as `refused`, including a `BMERGE_OFF=1` no-op that exits 0.
+`btelemetry` 0.4.0 records refused apply and rollback receipts as `refused`, including a `BMERGE_OFF=1` no-op that exits 0.
 
 Run `bmerge --help` for a complete `plan -> verify-remote -> apply -> rollback` example. The example previews rollback with `--dry-run`. All commands use the current directory unless you pass `--repo PATH`.
 

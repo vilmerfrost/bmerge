@@ -31,7 +31,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments as labels. `cli_telemetry_bmerge` checks the release binary.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
-In 1.6.1, `check`, `bisect` and `plan` share `branch_shas` in `reordered_branches` order. Include ejected and deferred lanes. Use the full commit IDs from the fold snapshot. Never resolve a lane again to report its SHA. Keep SHA queries free of path formatting options.
+In 1.7.0, `check`, `bisect` and `plan` share `branch_shas` in `reordered_branches` order. Include ejected and deferred lanes. Use the full commit IDs from the fold snapshot. Never resolve a lane again to report its SHA. Keep SHA queries free of path formatting options.
 
 Run gates with stdin from `/dev/null`, `GIT_TERMINAL_PROMPT=0` and private scratch space. Test SIGINT and SIGTERM on all three commands with torture #13. Verify on macOS arm64 and the `blood-linux-028` Boat snapshot (Linux x86_64). Delete the guest after verification.
 

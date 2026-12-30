@@ -6,7 +6,7 @@
 4. **Blood `0.0.28` laws:** Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files); keep `provide { std.sys.Host }` in `main.blood` and tests only.
 5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings) and `./bmerge torture-check --all --json` (`13/13`). Run from the checkout holding the base and use `--sync-worktree` when clean. Other worktrees must refuse. Use `--retry-failed N` for flaky gates, and expect `BMERGE_OFF=1 bmerge apply` to exit `0` with `REFUSED_OFF`. Zero PII/private paths; never touch `logo/` or `LICENSE`.
 
-In 1.6.1, `check`, `bisect` and `plan` share `branch_shas` in `reordered_branches` order. Include ejected and deferred lanes. Use the full commit IDs from the fold snapshot. Never resolve a lane again to report its SHA. Keep SHA queries free of path formatting options.
+In 1.7.0, `check`, `bisect` and `plan` share `branch_shas` in `reordered_branches` order. Include ejected and deferred lanes. Use the full commit IDs from the fold snapshot. Never resolve a lane again to report its SHA. Keep SHA queries free of path formatting options.
 
 Run gates with stdin from `/dev/null`, `GIT_TERMINAL_PROMPT=0` and private scratch space. Test SIGINT and SIGTERM on all three commands with torture #13. Verify on macOS arm64 and the `blood-linux-028` Boat snapshot (Linux x86_64). Delete the guest after verification.
 

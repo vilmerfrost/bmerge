@@ -1,7 +1,7 @@
 namespace bmerge
 
 pub fn version() -> str {
-    "1.6.1"
+    "1.7.0"
 }
 
 @derive(Copy, Eq, Show)
@@ -745,7 +745,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.6.1")
+    assert(version() == "1.7.0")
 }
 
 test "merge_workflow_and_defaults" {
