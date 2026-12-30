@@ -96,6 +96,20 @@ test "cli_telemetry_bmerge" {
         if std.sys.Fs.exists("./bmerge")? {
             let tmp = std.r#test.TempDir.with_prefix("bmerge-telemetry")?
             defer std.r#test.TempDir.close(move tmp)?
+            let log_off = tmp.join("disabled")?
+            let disabled = cli_run(["apply", "--receipt", "unused", "--json"], tmp.path(),
+                ["BMERGE_OFF=1", "BLOODTOOLS_TELEMETRY_FILE=$log_off"])?
+            assert cli_code(disabled) == 0
+            // A Git shim may also record the read of the current commit.
+            let recorded = 0u64
+            for line in std.sys.Fs.read_text(log_off)?.lines() {
+                let event = std.json.decode<btelemetry.TelemetryEvent>(line)?
+                if event.tool == "bmerge" {
+                    assert event.cmd == "apply" && event.exit == 0 && event.outcome == "refused"
+                    recorded += 1
+                }
+            }
+            assert recorded == 1
             let cases: Vec<(Vec<str>, str, u8)> = [
                 ([], "", 0u8),
                 (["--version"], "version", 0u8),
@@ -115,6 +129,7 @@ test "cli_telemetry_bmerge" {
                 assert line.ends_with("}\n") && line.lines().len() == 1 && !line.contains("private")
                 let event = std.json.decode<btelemetry.TelemetryEvent>(line)?
                 assert event.tool == "bmerge" && event.cmd == cmd && event.exit == code
+                assert event.outcome == (if code == 0 { "ok" } else { "error" })
                 assert !event.project.is_empty() && event.us > 0 && event.rss_kb > 0
                 assert event.out_bytes == on.stdout.len() && event.est_tokens == (event.out_bytes + 3) / 4
             }

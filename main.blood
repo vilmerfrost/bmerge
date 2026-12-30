@@ -1,7 +1,7 @@
 namespace bmerge
 
 pub fn version() -> str {
-    "1.6.0"
+    "1.6.1"
 }
 
 @derive(Copy, Eq, Show)
@@ -491,6 +491,11 @@ priv fn cli_error(args: Vec<str>, err: MergeError) -> u8 needs { std.sys.Stdio }
 }
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let refused = false
+    run_cli_inner(args, mut refused)
+}
+
+priv fn run_cli_inner(args: Vec<str>, mut refused: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let parsed = try {
         parse_cli_args(args)?
     } catch {
@@ -584,6 +589,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             } else {
                 write_stdout(format_apply_human(receipt))
             }
+            refused = receipt.status.starts_with("REFUSED_")
             apply_exit_code(receipt.status)
         },
         .Rollback => {
@@ -604,6 +610,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             } else {
                 write_stdout(format_apply_human(receipt))
             }
+            refused = receipt.status.starts_with("REFUSED_")
             apply_exit_code(receipt.status)
         },
         .TortureCheck => {
@@ -700,16 +707,19 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btelemetry.TelemetrySys } {
         let args = std.os.args()
         let span = btelemetry.begin("bmerge", telemetry_cmd(args))
+        let refused = false
         let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
             let sub = telemetry_cmd(args)
             let status = if sub == "check" || sub == "bisect" || sub == "plan" {
                 try { watched_cli(args)? } catch {
                     std.sys.IoError { kind, .. } => cli_error(args, MergeError.IoFailed { detail: kind.message() }),
                 }
-            } else { run_cli(args) }
+            } else { run_cli_inner(args, mut refused) }
             (status, StdoutBytes.total())
         }
-        btelemetry.finish_with_bytes(span, out_bytes, code)
+        // REFUSED_OFF is a successful no-op for the caller.
+        let outcome: btelemetry.Outcome = if refused { .Refused } else if code == 0 { .Ok } else { .Error }
+        btelemetry.finish_with_bytes_and_outcome(span, out_bytes, code, outcome)
         code
     }
 }
@@ -735,7 +745,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.6.0")
+    assert(version() == "1.6.1")
 }
 
 test "merge_workflow_and_defaults" {
