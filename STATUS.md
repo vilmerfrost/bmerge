@@ -1,7 +1,8 @@
 # bmerge Status
 
-- **Version:** `1.5.1`
-- **Toolchain:** Blood `0.0.26`
+- **Version:** `1.6.0`
+- **Toolchain:** Blood `0.0.28`
+- **Dependency:** `btelemetry` 0.2.0
 - **Status:** **Slice 2 + Adversarial Torture & Concurrency Stress Pass complete** — Safe Atomic Batch Landing (`bmerge apply`), Transactional CAS Base/Rollback Ref Updates, Rollback (`bmerge rollback`), `BMERGE_OFF=1` Opt-Out, and `bmerge torture-check [--all] [--json]` (`13/13 PASS`) verified and built (`./bmerge`)
 
 ## Milestones
@@ -12,17 +13,19 @@
 | **Slice 0:** `bmerge check` & `bmerge bisect` (read-only `git merge-tree` batch fold + `O(log N)` poison & pairwise interaction isolator) | Done | `fold.blood`, `bisect.blood`, `main.blood`, `merge_tests.blood` (`blood check`, `blood lint`, `blood test`, release build all green) |
 | **Slice 1:** Parallel speculative bisect (`--jobs N` via `PoolTasks`) + `bdiff-live` producer-before-consumer ordering (`order.blood`) + atomic train receipt (`bmerge plan`) | Done | `order.blood`, `plan.blood`, thread-safe `Mutex` cache + concurrent bisect halves, `17/17` tests passing, `0` lint findings |
 | **Slice 2:** Safe merge-train conductor integration (`bmerge apply` & `bmerge rollback`) behind `BMERGE_OFF=1` | Done | `apply.blood`, `apply_tests.blood`, receipt integrity & `branch_shas` check, kernel-atomic CAS `git update-ref`, rollback ref, `25/25` tests passing, `0` lint findings |
-| **Adversarial Torture & Concurrency Pass:** `bmerge torture-check [--all] [--json]` | Done | `torture.blood`, `torture_audit.blood`, `torture_tests.blood`, `56/56` tests passing, `0` lint findings, `13/13 PASS` release CLI torture suite, 4 real concurrency/cleanup/tamper bugs fixed |
+| **Adversarial Torture & Concurrency Pass:** `bmerge torture-check [--all] [--json]` | Done | `torture.blood`, `torture_audit.blood`, `torture_tests.blood`, `57/57` tests passing, `0` lint findings, `13/13 PASS` release CLI torture suite, 4 real concurrency/cleanup/tamper bugs fixed |
 
 ## Adversarial Torture & Concurrency Stress Pass (`./bmerge torture-check --all`)
 
+Version 1.6.0 reports the recorded commit for every lane in check, bisect and plan JSON. The CLI test covers a conflict, its deferred consumer and a failed gate in one train. Torture #13 checks both interruption signals in all three modes.
+
 - `blood check`: **pass** (`ok: check`)
 - `blood lint`: **pass** (`0` lint findings)
-- `blood test`: **pass** (`56/56` tests passing)
+- `blood test`: **pass** (`57/57` tests passing)
 - `blood build --release -o ./bmerge`: **pass**
 - `./bmerge torture-check --all`: **13/13 PASS**
 
-Version 1.5.1 verifies stacked edits and deletions against the landed tree, rejects missing history and nonlocal destinations, and pins parallel probes to recorded commits. Red batches test the base. Explicit dependency failures defer consumers. Split mode batches 200 pairs per call. Gates stream logs to disk and stop their process groups on interruption. The CLI checks dry runs, quotes recovery commands and emits compact JSON errors.
+The train verifies stacked edits and deletions against the landed tree, rejects missing history and nonlocal destinations, and pins parallel probes to recorded commits. Red batches test the base. Explicit dependency failures defer consumers. Split mode batches 200 pairs per call. Gates stream logs to disk and stop their process groups on interruption. The CLI checks dry runs, quotes recovery commands and emits compact JSON errors.
 
 Current coverage includes rejection of dirty and unsynchronized checkouts, clean checkout updates, author and committer overrides, and one-shot gate recovery. See [the CLI guide](README.md#landing-a-train) for the new defaults.
 

@@ -1,7 +1,7 @@
 namespace bmerge
 
 pub fn version() -> str {
-    "1.5.1"
+    "1.6.0"
 }
 
 @derive(Copy, Eq, Show)
@@ -79,6 +79,9 @@ Value options accept --flag=value. --depends B:A requires both names in --branch
 Apply and rollback require a local branch. Dry runs check the checkout too.
 A red base with no passing first-wave subset gives BASE_RED and HOLD_ALL in plan.
 Receipts include the gate command. Keep secrets in the environment.
+Gates run in a disposable tree with stdin from /dev/null and GIT_TERMINAL_PROMPT=0.
+check, bisect and plan report branch_shas for every lane, including ejections.
+Match branch_shas[].branch to its recorded commit_sha even if a ref moves.
 --json emits one compact object, including errors on exit 2.
 "#
 }
@@ -732,7 +735,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.1")
+    assert(version() == "1.6.0")
 }
 
 test "merge_workflow_and_defaults" {

@@ -786,6 +786,10 @@ test "parallel bisect uses the recorded tip even if a lane moves in the first ga
         assert test_git(repo, ["rev-parse", "good"])?.trim() != sha
         let stale = run_apply(repo, path, default_apply_options())?
         assert !stale.stale_branches.is_empty()
+        let _ = test_git(repo, ["update-ref", "refs/heads/good", sha.clone()])?
+        let report = run_bisect(repo, "main", ["good", "bad"], gate, opts)?
+        assert report.branch_shas == plan.branch_shas && report.clean_branches == ["good"]
+        assert test_git(repo, ["rev-parse", "good"])?.trim() != sha
     }
 }
 

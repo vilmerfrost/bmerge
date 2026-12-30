@@ -146,9 +146,12 @@ for marker in "$READY".*; do
     rm "$marker"
 done
 "#
-    for mode in ["check", "bisect", "plan"] {
+    let runs: Vec<(str, str)> = [
+        ("check", "INT"), ("check", "TERM"), ("bisect", "INT"),
+        ("bisect", "TERM"), ("plan", "INT"), ("plan", "TERM"),
+    ]
+    for (mode, sig) in runs {
         let cmd = std.sys.command("env")
-        let sig = if mode == "plan" { "TERM" } else { "INT" }
         let code = if sig == "TERM" { "143" } else { "130" }
         for arg in ["SIGNAL=$sig", "EXPECTED=$code", "/bin/sh", "-c", script.clone(), "signals", bin.clone(), mode.clone(), scratch.clone()] {
             std.sys.arg(mut cmd, arg)

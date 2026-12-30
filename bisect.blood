@@ -35,6 +35,7 @@ pub fn default_run_options() -> RunOptions {
 
 @derive(Eq, Show, std.Json)
 pub struct BatchReport {
+    pub branch_shas: Vec<BranchRefState> = [],
     pub deferred_branches: Vec<DeferredBranch> = [],
     pub mode: str,
     pub status: str,
@@ -1000,8 +1001,19 @@ priv fn bisect_loop(
     }
 }
 
-/// Speculatively folds all branches (after optional producer-before-consumer ordering),
-/// ejects text conflicts up front, and runs `--gate-cmd` once.
+// Snapshot every lane before any gate runs, including lanes later ejected or deferred.
+priv fn recorded_heads(ordered: Vec<str>, commits: Map<str, str>) -> Vec<BranchRefState> fails { MergeError } {
+    let heads: Vec<BranchRefState> = []
+    for branch in ordered {
+        let .Some(commit_sha) = commits.get_cloned(branch) else {
+            fail MergeError.InvalidInput { detail: "missing recorded commit for '$branch'" }
+        }
+        heads.push(BranchRefState { branch: branch.clone(), commit_sha })
+    }
+    heads
+}
+
+/// Fold in dependency order, eject text conflicts and run the gate once.
 pub fn run_check(
     repo_path: str,
     base_ref: str,
@@ -1015,6 +1027,7 @@ pub fn run_check(
     let total_branches = ordered.len()
 
     let ctx = open_repo(repo_path, base_ref, ordered)?
+    let branch_shas = recorded_heads(ordered, ctx.branch_commits)?
     let dependencies = explicit_dependencies(ordered, opts.depends_specs)?
     let deferred: Vec<DeferredBranch> = []
     let initial_fold = initial_batch(ctx, ordered, dependencies, mut deferred)?
@@ -1025,6 +1038,7 @@ pub fn run_check(
         let end_ns = std.sys.Clock.now()
         return BatchReport {
             mode: "check",
+            branch_shas,
             status: "ALL_CONFLICTED",
             base: base_ref.clone(),
             base_commit: ctx.base_commit,
@@ -1053,6 +1067,7 @@ pub fn run_check(
     if outcome.passed {
         BatchReport {
             mode: "check",
+            branch_shas,
             status: "BATCH_GREEN",
             base: base_ref.clone(),
             base_commit: ctx.base_commit,
@@ -1076,6 +1091,7 @@ pub fn run_check(
     } else {
         BatchReport {
             mode: "check",
+            branch_shas,
             status: "BATCH_RED",
             base: base_ref.clone(),
             base_commit: ctx.base_commit,
@@ -1099,8 +1115,7 @@ pub fn run_check(
     }
 }
 
-/// Internal bisect entry point that also returns the resolved `RepoContext` and `OrderingResult`
-/// so `bmerge plan` can emit branch commit SHAs and original/reordered ordering without re-opening git.
+/// Keep the resolved map available to library callers alongside the ordered JSON snapshot.
 pub struct BisectExecution {
     pub report: BatchReport,
     pub original_branches: Vec<str>,
@@ -1121,10 +1136,7 @@ pub fn run_bisect_detailed(
     let total_branches = ordered.len()
 
     let ctx = open_repo(repo_path, base_ref, ordered)?
-    let branch_commits_copy = Map.new<str, str>()
-    ctx.branch_commits.for_each { k, v =>
-        branch_commits_copy.insert(k.clone(), v.clone())
-    }
+    let branch_shas = recorded_heads(ordered, ctx.branch_commits)?
 
     let dependencies = explicit_dependencies(ordered, opts.depends_specs)?
     let deferred: Vec<DeferredBranch> = []
@@ -1137,6 +1149,7 @@ pub fn run_bisect_detailed(
         return BisectExecution {
             report: BatchReport {
                 mode: "bisect",
+                branch_shas,
                 status: "ALL_CONFLICTED",
                 base: base_ref.clone(),
                 base_commit: ctx.base_commit,
@@ -1158,7 +1171,7 @@ pub fn run_bisect_detailed(
                 failure_snippet: "all candidate branches hit text conflicts during speculative fold",
             },
             original_branches,
-            branch_commits: branch_commits_copy,
+            branch_commits: ctx.branch_commits,
         }
     }
 
@@ -1174,6 +1187,7 @@ pub fn run_bisect_detailed(
         return BisectExecution {
             report: BatchReport {
                 mode: "bisect",
+                branch_shas,
                 status: "BATCH_GREEN",
                 base: base_ref.clone(),
                 base_commit: ctx.base_commit,
@@ -1197,7 +1211,7 @@ pub fn run_bisect_detailed(
                 failure_snippet: "",
             },
             original_branches,
-            branch_commits: branch_commits_copy,
+            branch_commits: ctx.branch_commits,
         }
     }
 
@@ -1237,6 +1251,7 @@ pub fn run_bisect_detailed(
     BisectExecution {
         report: BatchReport {
             mode: "bisect",
+            branch_shas,
             status: if outcome.base_failure.is_empty() { "BISECT_COMPLETE" } else { "BASE_RED" },
             base: base_ref.clone(),
             base_commit: base_commit_copy,
@@ -1260,7 +1275,7 @@ pub fn run_bisect_detailed(
             failure_snippet: outcome.base_failure,
         },
         original_branches,
-        branch_commits: branch_commits_copy,
+        branch_commits: cfg.ctx.branch_commits,
     }
 }
 

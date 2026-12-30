@@ -25,9 +25,10 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_bmerge" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./bmerge")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "bmerge 1.5.1"
+            assert cli_probe(["--version"], 0u8)?.trim() == "bmerge ${version()}"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("manual git merge trains") && help.contains("plan --base main")
+            assert help.contains("branch_shas") && help.contains("GIT_TERMINAL_PROMPT=0")
             for sub in "plan apply rollback verify-remote check bisect torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
@@ -42,6 +43,49 @@ test "cli_contract_bmerge" {
             for (args, name) in bad {
                 let error = cli_probe(args, 2u8)?
                 assert error.contains(name) && error.contains("Try bmerge ")
+            }
+        }
+    }
+}
+
+test "cli_train_json_keeps_all_heads_and_gate_output_isolated" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./bmerge")? { return }
+        let tmp = std.r#test.TempDir.with_prefix("bmerge-cli-train")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let repo = tmp.path()
+        init_test_repo(repo)?
+        add_branch_file(repo, "main", "good", "shared.txt", "first\n")?
+        add_branch_file(repo, "main", "conflict", "shared.txt", "second\n")?
+        add_branch_file(repo, "main", "bad", "poison", "bad")?
+        add_branch_file(repo, "main", "consumer", "consumer", "later")?
+        let expected: Vec<BranchRefState> = []
+        for branch in ["good", "conflict", "bad", "consumer"] {
+            let commit_sha = test_git(repo, ["rev-parse", branch.clone()])?.trim()
+            expected.push(BranchRefState { branch: branch.clone(), commit_sha })
+        }
+        let base = test_git(repo, ["rev-parse", "main"])?.trim()
+        let gate = r#"echo noisy; echo diagnostic >&2; ! read -r line && test "$GIT_TERMINAL_PROMPT" = 0 && test -d "$TMPDIR" && test ! -e .git && test ! -e poison"#
+        for mode in ["check", "bisect", "plan"] {
+            let args: Vec<str> = [mode.clone(), "--repo", repo.clone(), "--base", "main", "--branches",
+                "good,conflict,bad,consumer", "--depends", "consumer:conflict", "--gate-cmd", gate.clone(), "--json"]
+            let out = cli_probe(args, if mode == "check" { 1u8 } else { 0u8 })?
+            assert out.lines().len() == 1
+            if mode == "plan" {
+                let plan = std.json.decode<TrainReceipt>(out)?
+                assert plan.branch_shas == expected && plan.base_commit == base
+                assert plan.land_branches == ["good"] && plan.decision == "LAND_PARTIAL"
+                assert plan.poison_branches[0].branch == "bad"
+                assert plan.deferred_branches[0].branch == "consumer"
+                assert plan.ejected_conflicts[0].branch == "conflict"
+            } else {
+                let report = std.json.decode<BatchReport>(out)?
+                assert report.branch_shas == expected && report.base_commit == base
+                assert report.deferred_branches[0].branch == "consumer"
+                assert report.ejected_conflicts[0].branch == "conflict"
+                if mode == "bisect" {
+                    assert report.clean_branches == ["good"] && report.poison_branches[0].branch == "bad"
+                } else { assert report.status == "BATCH_RED" }
             }
         }
     }

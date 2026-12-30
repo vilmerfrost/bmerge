@@ -120,7 +120,11 @@ priv fn resolve_commit(repo_path: str, ref_name: str) -> str needs { std.sys.Pro
         let fallback = if detail.is_empty() { out.stdout.trim() } else { detail }
         fail MergeError.InvalidRef { ref_name: ref_name.clone(), detail: fallback }
     }
-    out.stdout.trim()
+    let sha = out.stdout.trim()
+    if !valid_oid(sha) {
+        fail MergeError.InvalidRef { ref_name: ref_name.clone(), detail: "expected one full commit SHA" }
+    }
+    sha
 }
 
 /// Validates repository, base ref, and all candidate branches without mutating any refs or worktrees.
@@ -428,6 +432,8 @@ pub fn run_gate_on_tree_in_root(
     let start_ns = std.sys.Clock.now()
     let cmd = std.sys.command("env")
     std.sys.arg(mut cmd, "TMPDIR=$gate_tmp")
+    // Gates have no terminal, including when a Git subprocess tries to prompt.
+    std.sys.arg(mut cmd, "GIT_TERMINAL_PROMPT=0")
     std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)

@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bmerge" height="56">
 </picture>
 
-## Version 1.5.1
+## Version 1.6.0
 
 Run `bmerge --help` for a complete `plan -> verify-remote -> apply -> rollback` example. The example previews rollback with `--dry-run`. All commands use the current directory unless you pass `--repo PATH`.
 
@@ -15,13 +15,23 @@ bmerge tests a queue of ready branches together instead of one at a time, in [Bl
 
 ## What the receipt proves
 
+With `--json`, `check`, `bisect` and `plan` report the full base SHA in `base_commit` and one `{branch, commit_sha}` entry per lane in `branch_shas`, in `reordered_branches` order. Match the names in `ejected_conflicts`, `poison_branches`, `interactions` and `deferred_branches` to those entries to recover the exact heads from the run. Only `plan` produces a receipt for `apply`.
+
 Git selects the merge base from both parents of each speculative merge. Every probe uses the recorded commits, even if a branch moves while a gate runs. Missing history in a shallow clone or unrelated branch stops the fold with exit 2. Fetch the shared history before retrying. Apply checks the tree of the actual landing commit against `final_tree_sha` before updating any ref.
 
 Use `--depends consumer:producer` to require both lanes. Each name must occur in `--branches`, with or without `refs/heads/`. If a producer conflicts or fails, its direct and transitive consumers are deferred. Only the remaining set can pass the gate and land.
 
 After a red batch, `plan` and `bisect` test the base alongside the first subsets. If the base also fails and no subset passes, expect `BASE_RED`, no poison verdicts and a plan decision of `HOLD_ALL`. Check the gate and base first. A passing subset can repair the base, so the search continues in that case.
 
-Gates stream both outputs to a disposable `gate.log`. Failure reports retain up to 480 bytes from the end. SIGINT and SIGTERM cancel active gate process groups and remove temporary checkouts.
+### Disposable verification
+
+Each gate gets a fresh checkout without `.git`, a private `TMPDIR`, stdin from `/dev/null` and `GIT_TERMINAL_PROMPT=0`. Install the gate tools in the guest before you run the train. For example, in a Boat guest with the repository and its local branches, run
+
+```sh
+bmerge bisect --base main --branches lane-1,lane-2 --gate-cmd 'blood test' --jobs 2 --json
+```
+
+Both gate streams go to a disposable `gate.log`. Failure reports retain up to 480 bytes from the end. SIGINT and SIGTERM cancel active gate process groups, remove temporary checkouts and exit 130 and 143 respectively.
 
 ## Landing a train
 
@@ -79,7 +89,7 @@ One at a time was faster for 8 lanes with two bad ones, and for 8 lanes where tw
 ## Build
 
 ```sh
-blood build --release -o bmerge    # needs Blood 0.0.26, and git 2.40 or newer to run
+blood build --release -o bmerge    # needs Blood 0.0.28, and git 2.40 or newer to run
 ```
 
 ## Use

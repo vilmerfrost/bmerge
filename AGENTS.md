@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
 
-## Blood `0.0.26` Hard Laws
+## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -31,7 +31,11 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments as labels. `cli_telemetry_bmerge` checks the release binary.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
-In 1.5.1, fold recorded commits with both parents and let Git choose the merge base. Reject unrelated history. Verify the final commit tree before the atomic update. Apply and roll back only local branches. Keep checkout checks on dry runs, compact JSON errors on exit 2 and shell quoting in recovery hints.
+In 1.6.0, `check`, `bisect` and `plan` share `branch_shas` in `reordered_branches` order. Include ejected and deferred lanes. Use the full commit IDs from the fold snapshot. Never resolve a lane again to report its SHA. Keep SHA queries free of path formatting options.
+
+Run gates with stdin from `/dev/null`, `GIT_TERMINAL_PROMPT=0` and private scratch space. Test SIGINT and SIGTERM on all three commands with torture #13. Verify on macOS arm64 and the `blood-linux-028` Boat snapshot (Linux x86_64). Delete the guest after verification.
+
+Fold recorded commits with both parents and let Git choose the merge base. Reject unrelated history. Verify the final commit tree before the atomic update. Apply and roll back only local branches. Keep checkout checks on dry runs, compact JSON errors on exit 2 and shell quoting in recovery hints.
 
 For split plans, gate only `cohort_a` and apply only `land_branches`. Keep deferred branches and their transitive `--depends` consumers out of the landing transaction. Test `--branch-meta`, second parents and read-only `verify-remote` with torture #9. Tests #10–13 cover stacked edits and deletions, shallow history and nonlocal refs, `BASE_RED` and transitive ejection, and SIGINT/SIGTERM cleanup. Keep the base probe off the green path.
 

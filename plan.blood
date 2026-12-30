@@ -137,15 +137,6 @@ pub fn run_plan(
     let rep = exec.report
     let decision = compute_train_decision(rep)
 
-    let branch_shas: Vec<BranchRefState> = []
-    for b in rep.reordered_branches {
-        let sha = exec.branch_commits.get_cloned(b) ?? ""
-        branch_shas.push(BranchRefState {
-            branch: b.clone(),
-            commit_sha: sha,
-        })
-    }
-
     let receipt = TrainReceipt {
         gate_cmd: gate_cmd.clone(), depends_specs: opts.depends_specs.clone(),
         split: opts.split, meta_path: opts.meta_path.clone(),
@@ -167,7 +158,7 @@ pub fn run_plan(
         reordered_branches: rep.reordered_branches,
         ordering_reasons: rep.ordering_reasons,
         ordering_cycles: rep.ordering_cycles,
-        branch_shas,
+        branch_shas: rep.branch_shas,
         land_branches: rep.clean_branches.clone(),
         clean_branches: rep.clean_branches,
         ejected_conflicts: rep.ejected_conflicts,
@@ -195,9 +186,9 @@ pub fn run_plan(
         receipt.cohorts = split.cohorts
         receipt.deferred_branches = split.deferred
         for d in receipt.deferred_branches {
-            receipt.branch_shas.push(BranchRefState { branch: d.branch.clone(), commit_sha: split.shas.get_cloned(d.branch) ?? "" })
             receipt.reordered_branches.push(d.branch.clone())
         }
+        receipt.branch_shas = recorded_heads(receipt.reordered_branches, split.shas)?
         if !receipt.deferred_branches.is_empty() && receipt.decision == "LAND_BATCH" {
             receipt.decision = "LAND_PARTIAL"
         }
