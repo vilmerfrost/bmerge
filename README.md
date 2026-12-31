@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/vilmerfrost/bmerge.svg)](https://bloodpkg.org/pkg/vilmerfrost/bmerge/)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
   <img src="logo/wordmark-light.svg" alt="bmerge" height="56">
