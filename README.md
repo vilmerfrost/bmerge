@@ -91,7 +91,7 @@ One at a time was faster for 8 lanes with two bad ones, and for 8 lanes where tw
 ## Build
 
 ```sh
-blood build --release -o bmerge    # needs Blood 0.0.28, and git 2.40 or newer to run
+blood build --release -o bmerge    # needs Blood 0.0.30, and git 2.40 or newer to run
 ```
 
 ## Use
